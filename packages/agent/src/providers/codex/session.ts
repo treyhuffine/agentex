@@ -2,7 +2,7 @@ import { normalizeTitle, throwIfTitleAborted, type NativeTitleOptions } from "..
 import { codexPlanToolArgs } from "./plan-tool.js";
 import { readLatestCodexTelemetry } from "../../telemetry/codex-durable.js";
 import { assertCodexModelTier, codexServiceTierArgs, codexTierId, validateCodexServiceTier } from "./service-tier.js";
-import { ServiceTierObserver, serviceTierEvent, ServiceTierConfigurationError } from "../../utils/service-tier.js";
+import { ServiceTierObserver, serviceTierEvent, ServiceTierConfigurationError, validateServiceTier } from "../../utils/service-tier.js";
 import { TelemetryStore } from "../../telemetry/store.js";
 import { codexRateLimits } from "./transcript-normalize.js";
 import type { ChildProcess } from "node:child_process";
@@ -52,6 +52,8 @@ import {
 } from "./permissions.js";
 import { prepareCodexMcp, splitCodexExtraArgs } from "./mcp.js";
 import { cleanupCodexSkills, prepareCodexSkills, type CodexSkills } from "./skills.js";
+import { createSessionControls, UNSUPPORTED_CONTROLS, unsupportedControl, type ControlCapabilities, type ControlResult, type ConversationSnapshot, type SessionControls, type LiveConfiguration } from "../../control-plane.js";
+import { codexMessageInput, probeCodexControls, type CodexControlProfile } from "./controls.js";
 
 /**
  * Extract a resume thread id from session params (reusing the codec's
@@ -473,7 +475,10 @@ export async function startCodexSession(
     throw new Error("Failed to open stdio on Codex process");
   }
 
-  const session = new CodexSessionImpl(proc, ctx, cwd, config.model ?? null, instructions, skills, permissions, options.ephemeral ?? false);
+  const controlSignal = ctx.signal && options.startupSignal
+    ? AbortSignal.any([ctx.signal, options.startupSignal]) : options.startupSignal ?? ctx.signal;
+  const session = new CodexSessionImpl(proc, ctx, cwd, config.model ?? null, instructions, skills, permissions, options.ephemeral ?? false,
+    () => probeCodexControls(resolved, cwd, env, controlSignal));
 
   // Cancellation must own the process before any startup RPC can block.
   const onAbort = () => { void session.close(); };
@@ -514,7 +519,14 @@ export async function startCodexSession(
 export { codexGoalCapability } from "./goal-capability.js";
 
 export class CodexSessionImpl implements AgentSession {
-  private readonly speed: ServiceTierObserver;
+  readonly controls: SessionControls;
+  private _historyControlActive = false;
+  private readonly _controlCapabilities: ControlCapabilities = { ...UNSUPPORTED_CONTROLS, terminalStatus: "native", approvalsSurviveRestart: false };
+  private _liveConfiguration: LiveConfiguration = {};
+  private _liveCollaborationMode: Record<string, unknown> | null = null;
+  private _nativeSettingsUpdate = false;
+  private _deferForkGoalContinuation = false;
+  private speed: ServiceTierObserver;
   get serviceTier() { return this.speed.snapshot(); }
   private _state: SessionState = "idle";
   /**
@@ -568,6 +580,8 @@ export class CodexSessionImpl implements AgentSession {
   private _interruptPromise: Promise<void> | null = null;
   /** Prevents a late interrupt request after the terminal frame was observed. */
   private _turnTerminalObserved = false;
+  /** Root native turn ids whose terminal notification was already consumed. Bounded for long-lived sessions. */
+  private readonly _terminalTurnIds = new Set<string>();
 
   /** Stamps `tool_result.toolName` by correlating with prior `tool_call`s. */
   private readonly _trackToolName = createToolNameTracker();
@@ -628,10 +642,131 @@ export class CodexSessionImpl implements AgentSession {
     private readonly permissions: CodexThreadPermissions = codexThreadPermissions(ctx.config),
     /** Start the root thread ephemeral. */
     private readonly ephemeral: boolean = false,
+    private readonly probeControls?: () => Promise<CodexControlProfile>,
   ) {
     this.speed = new ServiceTierObserver(ctx.config?.serviceTier);
     this._resumeThreadId = readCodexResumeId(ctx.sessionParams);
     this._expectedThreadId = this._resumeThreadId;
+    this._controlCapabilities.resume = !this.ephemeral;
+    this.controls = createSessionControls(this, this._controlCapabilities, {
+      activeTurnId: () => this._turnTerminalObserved ? null : this._activeTurnId,
+      fork: boundary => this.withHistoryControl<{ sessionId: string }>(async () => {
+        if (!this._deferForkGoalContinuation && this._goals.getGoal()?.status === "active") return unsupportedControl("This Codex protocol cannot fork an active goal without automatic continuation");
+        const result = await this.boundedRpcRequest("thread/fork", { threadId: this._threadId, excludeTurns: true,
+          ...(this._deferForkGoalContinuation ? { deferGoalContinuation: true } : {}),
+          ...(boundary.kind === "turn" ? { lastTurnId: boundary.id } : {}) }, 10_000);
+        const sessionId = str(asObj(result, "thread"), "id");
+        if (!sessionId || sessionId === this._threadId) throw new Error("Codex did not return a distinct forked thread id");
+        return { status: "ok", value: { sessionId } };
+      }),
+      snapshot: () => this.withHistoryControl(() => this.readConversationSnapshot()),
+      revert: boundary => this.withHistoryControl<{ snapshot: ConversationSnapshot; filesRestored: false }>(async () => {
+        const signal = AbortSignal.timeout(30_000);
+        const before = await this.boundedRpcRequest("thread/read", { threadId: this._threadId, includeTurns: false }, 10_000, signal);
+        const thread = asObj(before, "thread");
+        if (thread["ephemeral"] !== false || thread["historyMode"] !== "paginated") return unsupportedControl("Codex revert requires persistent paginated history; legacy and ephemeral threads cannot be reverted");
+        await this.boundedRpcRequest("thread/revert", { threadId: this._threadId, beforeTurnId: boundary.id }, 10_000, signal);
+        const snapshot = await this.readConversationSnapshot(signal);
+        if (snapshot.status !== "ok") return { status: "failed", code: "readback_failed", reason: "Revert was acknowledged but authoritative readback failed", mayHaveApplied: true };
+        return { status: "ok", value: { snapshot: snapshot.value, filesRestored: false } };
+      }),
+      steer: async (message, expectedTurnId) => {
+        if (message.outputSchema) return unsupportedControl("Codex turn/steer does not accept outputSchema");
+        try {
+          const result = await this.boundedRpcRequest("turn/steer", { threadId: this._threadId, input: codexMessageInput(message), expectedTurnId }, 10_000);
+          if (str(result, "turnId") !== expectedTurnId) return { status: "failed", code: "turn_mismatch", reason: "Codex steering acknowledgement did not match expectedTurnId", mayHaveApplied: true };
+          return { status: "ok", value: { turnId: expectedTurnId } };
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          if (/no active turn|expected.*turn|turn.*mismatch|turn.*not.*active/i.test(reason)) return { status: "rejected", code: "stale_turn", reason };
+          throw error;
+        }
+      },
+      sendMessage: async (message, options) => ({ status: "ok", value: await this.sendTurn("", options, { input: codexMessageInput(message), outputSchema: message.outputSchema }) }),
+      reconfigure: changes => this.withHistoryControl<{ applied: LiveConfiguration; mode: "live" | "next_turn" }>(async () => {
+        const signal = AbortSignal.timeout(30_000);
+        if (changes.model !== undefined && !changes.model.trim()) return { status: "rejected", code: "invalid_input", reason: "Model must be nonempty" };
+        let collaborationMode = this._liveCollaborationMode
+          ? { ...this._liveCollaborationMode, settings: { ...asObj(this._liveCollaborationMode, "settings") } } : null;
+        if (changes.modeId !== undefined) {
+          const response = await this.boundedRpcRequest("collaborationMode/list", {}, 10_000, signal);
+          const selected = resolveCollaborationModeParam(parseCollaborationModes(response), changes.modeId);
+          if (!selected) return { status: "rejected", code: "invalid_input", reason: "Codex did not advertise the requested collaboration mode" };
+          const model = changes.model ?? this._liveConfiguration.model ?? this._selectedModel ?? this.model;
+          if (model) selected.settings["model"] = model;
+          const effort = changes.effort ?? this._liveConfiguration.effort ?? this.ctx.config?.effort;
+          if (effort) selected.settings["reasoning_effort"] = effort;
+          selected.settings["reasoning_effort"] ??= null;
+          selected.settings["developer_instructions"] = this.instructions ?? selected.settings["developer_instructions"] ?? null;
+          if (!selected.settings["model"]) return { status: "rejected", code: "invalid_input", reason: "Codex collaboration mode requires a selected model" };
+          collaborationMode = selected as { mode: string; settings: Record<string, unknown> };
+        }
+        const tier = changes.serviceTier ?? this._liveConfiguration.serviceTier ?? this.ctx.config?.serviceTier;
+        if (tier !== undefined) {
+          validateServiceTier(tier);
+          if (tier !== "default") {
+            const config = await this.boundedRpcRequest("config/read", { includeLayers: false }, 10_000, signal);
+            const feature = tier === "ultrafast" ? "ultrafast_mode" : "fast_mode";
+            if (asObj(asObj(config, "config"), "features")[feature] === false) return unsupportedControl(`Codex ${feature} is disabled`);
+            const entries: unknown[] = [];
+            const cursors = new Set<string>();
+            let cursor: string | undefined;
+            do {
+              const page = await this.boundedRpcRequest("model/list", { includeHidden: true, ...(cursor ? { cursor } : {}) }, 10_000, signal);
+              if (Array.isArray(page["data"])) entries.push(...page["data"]);
+              cursor = str(page, "nextCursor") || undefined;
+              if (cursor && cursors.has(cursor)) throw new Error("Codex returned a repeated model catalog cursor");
+              if (cursor) cursors.add(cursor);
+              if (cursors.size > 1000) throw new Error("Codex model catalog exceeded pagination limit");
+            } while (cursor);
+            assertCodexModelTier(tier, changes.model ?? this._liveConfiguration.model ?? this._selectedModel ?? this.model ?? "", entries);
+          }
+        }
+        if (collaborationMode) {
+          if (changes.model !== undefined) collaborationMode.settings["model"] = changes.model;
+          if (changes.effort !== undefined) collaborationMode.settings["reasoning_effort"] = changes.effort;
+        }
+        if (this._nativeSettingsUpdate) {
+          await this.boundedRpcRequest("thread/settings/update", { threadId: this._threadId,
+            ...(changes.model !== undefined ? { model: changes.model } : {}),
+            ...(changes.effort !== undefined ? { effort: changes.effort } : {}),
+            ...(changes.serviceTier !== undefined ? { serviceTier: codexTierId(changes.serviceTier) } : {}),
+            ...(collaborationMode ? { collaborationMode } : {}),
+          }, 10_000, signal);
+        }
+        // Older protocols receive equivalent native turn/start overrides at the next explicit send.
+        this._liveConfiguration = { ...this._liveConfiguration, ...changes };
+        this._liveCollaborationMode = collaborationMode;
+        if (changes.model !== undefined) this._selectedModel = changes.model;
+        if (changes.serviceTier !== undefined) this.speed = new ServiceTierObserver(changes.serviceTier);
+        return { status: "ok", value: { applied: { ...changes }, mode: "next_turn" } };
+      }),
+      listBackgroundProcesses: async () => {
+        const signal = AbortSignal.timeout(30_000);
+        const processes: import("../../control-plane.js").BackgroundProcess[] = [];
+        const seen = new Set<string>();
+        let cursor: string | undefined;
+        do {
+          const page = await this.boundedRpcRequest("thread/backgroundTerminals/list", { threadId: this._threadId, limit: 100, ...(cursor ? { cursor } : {}) }, 10_000, signal);
+          if (!Array.isArray(page["data"]) || !("nextCursor" in page)) throw new Error("Invalid Codex background terminal page");
+          for (const native of page["data"]) {
+            const value = obj(native); const id = str(value, "processId");
+            if (!id) throw new Error("Codex background terminal has no processId");
+            processes.push({ id, command: str(value, "command") || undefined, cwd: str(value, "cwd") || undefined, native });
+          }
+          cursor = str(page, "nextCursor") || undefined;
+          if (cursor && seen.has(cursor)) throw new Error("Codex repeated background terminal cursor");
+          if (cursor) seen.add(cursor);
+          if (seen.size > 1000) throw new Error("Codex background terminal list exceeded pagination limit");
+        } while (cursor);
+        return { status: "ok", value: processes };
+      },
+      terminateBackgroundProcess: async id => {
+        const result = await this.boundedRpcRequest("thread/backgroundTerminals/terminate", { threadId: this._threadId, processId: id }, 10_000);
+        if (typeof result["terminated"] !== "boolean") throw new Error("Codex did not return a terminal termination result");
+        return { status: "ok", value: { terminated: result["terminated"] } };
+      },
+    });
 
     this.telemetry.setRateLimitRefresh(async () => {
       const authRevision = this.telemetry.rateLimitScopeVersion;
@@ -1015,10 +1150,20 @@ export class CodexSessionImpl implements AgentSession {
     // (verified against codex 0.130.0 app-server). This is the same capability
     // the official VS Code client declares; it gates access to experimental RPC
     // methods, not turn semantics.
-    await this.startupRpc("initialize", {
+    const initialized = await this.startupRpc("initialize", {
       clientInfo: { name: "agentex", version: "1.0.0" },
       capabilities: { experimentalApi: true },
     });
+    // Unknown/custom transports must not inherit controls from another binary.
+    // Native userAgent identifies a versioned app-server; its generated schema is the proof.
+    if (this.probeControls && /\d+\.\d+\.\d+/.test(str(initialized, "userAgent"))) {
+      const profile = await this.probeControls();
+      Object.assign(this._controlCapabilities, profile.capabilities);
+      // Resume is an existing transport contract, independent of optional control schema diagnostics.
+      this._controlCapabilities.resume = !this.ephemeral;
+      this._nativeSettingsUpdate = profile.settingsUpdate;
+      this._deferForkGoalContinuation = profile.deferGoalContinuation === true;
+    }
 
     // 1b. The chat's skills, before any thread exists to use them. They're
     // this process's alone: nothing is written to the project or config.
@@ -1172,6 +1317,52 @@ export class CodexSessionImpl implements AgentSession {
   // Public API
   // -------------------------------------------------------------------------
 
+  private async withHistoryControl<T>(run: () => Promise<ControlResult<T>>): Promise<ControlResult<T>> {
+    if (this._historyControlActive || this._state !== "idle") return { status: "rejected", code: "busy", reason: "A turn or another native history control is in progress" };
+    this._historyControlActive = true;
+    try { return await run(); }
+    finally { this._historyControlActive = false; }
+  }
+
+  private async readConversationSnapshot(signal: AbortSignal = AbortSignal.timeout(30_000)): Promise<ControlResult<ConversationSnapshot>> {
+    if (!this._threadId) return { status: "rejected", code: "invalid_boundary", reason: "Codex has not assigned a thread id" };
+    const metadata = await this.boundedRpcRequest("thread/read", { threadId: this._threadId, includeTurns: false }, 10_000, signal);
+    const thread = asObj(metadata, "thread");
+    if (str(thread, "id") !== this._threadId) throw new Error("Codex snapshot returned another thread");
+    if (thread["historyMode"] === "legacy") {
+      const response = await this.boundedRpcRequest("thread/read", { threadId: this._threadId, includeTurns: true }, 10_000, signal);
+      const full = asObj(response, "thread");
+      if (str(full, "id") !== this._threadId || !Array.isArray(full["turns"])) throw new Error("Codex returned invalid legacy history");
+      const entries = full["turns"].map(native => ({ id: str(obj(native), "id"), kind: "turn" as const, native }));
+      if (entries.some(entry => !entry.id)) throw new Error("Codex returned a history turn without an id");
+      return { status: "ok", value: { sessionId: this._threadId, native: response, entries, complete: true } };
+    }
+    if (thread["historyMode"] !== "paginated") return unsupportedControl("Codex did not identify its native history format");
+    const entries: { id: string; kind: "turn"; native: unknown }[] = [];
+    const pages: Record<string, unknown>[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    let fullItems = true;
+    do {
+      const page = await this.boundedRpcRequest("thread/turns/list", { threadId: this._threadId, sortDirection: "asc", itemsView: "full", limit: 100, ...(cursor ? { cursor } : {}) }, 10_000, signal);
+      if (!Array.isArray(page["data"]) || !("nextCursor" in page)) throw new Error("Codex returned an invalid history page");
+      pages.push(page);
+      for (const native of page["data"]) {
+        const turn = obj(native); const id = str(turn, "id");
+        if (!id) throw new Error("Codex returned a history turn without an id");
+        if (turn["itemsView"] !== "full") fullItems = false;
+        entries.push({ id, kind: "turn", native });
+      }
+      cursor = str(page, "nextCursor") || undefined;
+      if (cursor && seen.has(cursor)) throw new Error("Codex repeated a history pagination cursor");
+      if (cursor) seen.add(cursor);
+      // Bound total work even when a faulty server returns endless distinct cursors.
+      if (pages.length >= 1000) break;
+    } while (cursor);
+    return { status: "ok", value: { sessionId: this._threadId, native: { ...metadata, pages }, entries,
+      complete: !cursor && fullItems, cursor: cursor ?? null } };
+  }
+
   async send(message: string, options?: SendOptions): Promise<SendHandle> {
     return this.sendTurn(message, options);
   }
@@ -1184,10 +1375,17 @@ export class CodexSessionImpl implements AgentSession {
   async sendTurn(
     message: string,
     options?: SendOptions,
-    extra: { images?: string[]; outputSchema?: unknown } = {},
+    extra: { images?: string[]; outputSchema?: unknown; input?: Record<string, unknown>[] } = {},
   ): Promise<SendHandle> {
     if (this._state === "closed") throw new Error("Session is closed");
     if (this._draining) throw new Error("Session is draining — no new sends accepted");
+    if (this._historyControlActive) throw new Error("A native history control is in progress");
+    // Configured persistent output is additive and must be proved for this runtime.
+    // The explicit internal extra.outputSchema path predates these controls and
+    // retains the one-shot executor's existing native schema semantics.
+    if (extra.outputSchema === undefined && this.ctx.config?.outputSchema !== undefined && !this._controlCapabilities.structuredOutput) {
+      throw new Error("Configured structured output is not supported by the selected Codex runtime");
+    }
 
     // No protocol-level guard — Codex's TUI demonstrates queueing of user
     // messages during an active turn, and our wire test (transcript
@@ -1221,20 +1419,25 @@ export class CodexSessionImpl implements AgentSession {
     // codex-cli 0.130.0+ expects `input` as a content-block array, not a plain
     // string. The MCP-style shape: [{type:"text", text:"..."}].
     const turnParams: Record<string, unknown> = {
-      input: [
+      input: extra.input ?? [
         { type: "text", text: message },
         ...(extra.images ?? []).map((imagePath) => ({ type: "localImage", path: imagePath })),
       ],
     };
-    if (extra.outputSchema !== undefined) turnParams["outputSchema"] = extra.outputSchema;
+    const outputSchema = extra.outputSchema ?? this.ctx.config?.outputSchema;
+    if (outputSchema !== undefined) turnParams["outputSchema"] = outputSchema;
     if (this._threadId) turnParams["threadId"] = this._threadId;
     // Codex app-server accepts model and reasoning effort as turn/start
     // overrides. Selected values become defaults for later turns on the same
     // thread, so forwarding the session config here works for fresh and
     // resumed sessions without mutating the user's global config.toml.
-    if (this.model) turnParams["model"] = this.model;
-    if (this.ctx.config?.effort) turnParams["effort"] = this.ctx.config.effort;
-    if (this.ctx.config?.serviceTier !== undefined) turnParams["serviceTier"] = codexTierId(this.ctx.config.serviceTier);
+    const selectedModel = this._liveConfiguration.model ?? this.model;
+    const selectedEffort = this._liveConfiguration.effort ?? this.ctx.config?.effort;
+    const selectedTier = this._liveConfiguration.serviceTier ?? this.ctx.config?.serviceTier;
+    if (selectedModel) turnParams["model"] = selectedModel;
+    if (selectedEffort) turnParams["effort"] = selectedEffort;
+    if (selectedTier !== undefined) turnParams["serviceTier"] = codexTierId(selectedTier);
+    if (this._liveCollaborationMode) turnParams["collaborationMode"] = this._liveCollaborationMode;
 
     let resolveFn!: (r: TurnResult) => void;
     let rejectFn!: (e: Error) => void;
@@ -2351,6 +2554,8 @@ export class CodexSessionImpl implements AgentSession {
       const thread = asObj(params, "thread");
       const parentThreadId = str(thread, "parentThreadId") || str(thread, "parent_thread_id");
       const rootThreadId = this._threadId ?? this._expectedThreadId;
+      // A conversation fork is an independent session, not a background subagent.
+      if (!parentThreadId && str(thread, "forkedFromId") === rootThreadId) return;
       const parentTask = this._backgroundTasks.get(parentThreadId);
       // App-server can publish child thread/started before the corresponding
       // root subAgentActivity item. Register only descendants of this session,
@@ -2594,6 +2799,7 @@ export class CodexSessionImpl implements AgentSession {
     }
 
     if (method === "turn/failed") {
+      if (!this.acceptTurnTerminal(params)) return;
       this.markTurnTerminalObserved();
       this._turnIsError = true;
       this._turnErrorMessage = str(params, "message") || str(params, "error") || "Turn failed";
@@ -2658,6 +2864,7 @@ export class CodexSessionImpl implements AgentSession {
     }
 
     if (type === "turn.failed" || type === "error") {
+      if (!this.acceptTurnTerminal(event)) return;
       this.markTurnTerminalObserved();
       this._turnIsError = true;
       this._turnErrorMessage = str(event, "message") || str(event, "error") || "Turn failed";
@@ -2746,7 +2953,21 @@ export class CodexSessionImpl implements AgentSession {
     return { inputTokens: input, outputTokens: output, ...(valid(cached) ? { cachedInputTokens: cached } : {}) };
   }
 
+  private acceptTurnTerminal(params: Record<string, unknown>): boolean {
+    const turnId = str(asObj(params, "turn"), "id") || str(params, "turnId") || str(params, "turn_id") || this._activeTurnId;
+    if (turnId) {
+      if (this._terminalTurnIds.has(turnId)) return false;
+      this._terminalTurnIds.add(turnId);
+      if (this._terminalTurnIds.size > 2048) this._terminalTurnIds.delete(this._terminalTurnIds.values().next().value!);
+    } else {
+      if (this._turnTerminalObserved) return false;
+      if (!this._activeTurnReady && !this._pendingResults.length && this._state === "idle") return false;
+    }
+    return true;
+  }
+
   private handleTurnCompleted(params: Record<string, unknown>): void {
+    if (!this.acceptTurnTerminal(params)) return;
     this.markTurnTerminalObserved();
     const usage = typeof params["usage"] === "object" && params["usage"] !== null
       ? (params["usage"] as Record<string, unknown>)
@@ -2789,8 +3010,8 @@ export class CodexSessionImpl implements AgentSession {
       providerType: "codex",
       sessionId: this._threadId,
       messageId: null,
-      eventId: null,
-      turnId: null,
+      eventId: str(asObj(params, "turn"), "id") ? `codex:${this._threadId}:turn:${str(asObj(params, "turn"), "id")}:result` : null,
+      turnId: str(asObj(params, "turn"), "id") || str(params, "turnId") || str(params, "turn_id") || this._activeTurnId,
       parentToolCallId: null,
       raw: params,
     });

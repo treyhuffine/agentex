@@ -1,9 +1,11 @@
+import { UNSUPPORTED_CONTROLS } from "../../control-plane.js";
 import type { ProviderModule } from "../../types.js";
 import { openclawSessionCodec } from "./codec.js";
 
 export const openclawProvider: ProviderModule = {
   type: "openclaw",
   capabilities: {
+    controlPlane: UNSUPPORTED_CONTROLS,
     sessions: false,
     modelDiscovery: false,
     quotaProbing: false,

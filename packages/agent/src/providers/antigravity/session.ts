@@ -1,3 +1,5 @@
+import { AGY_CONTROLS } from "./controls.js";
+import { createSessionControls, type SessionControls } from "../../control-plane.js";
 import { unsupportedSessionTelemetry } from "../../telemetry/integration.js";
 import type {
   AgentSession,
@@ -33,7 +35,7 @@ import {
   classifyAgyFailure,
   mapAgyTurnStatus,
 } from "./parse.js";
-import { AGY_SIGN_IN_MESSAGE, buildAgyArgs, findAgyBinary, readAgyResumeId } from "./runtime.js";
+import { AGY_SIGN_IN_MESSAGE, assertAgyStructuredOutput, buildAgyArgs, findAgyBinary, readAgyResumeId } from "./runtime.js";
 import { cleanupAgySkills, prepareAgySkills, type AgySkills } from "./skills.js";
 
 interface ActiveTurn {
@@ -49,6 +51,7 @@ interface ActiveTurn {
  */
 export async function createAntigravitySession(ctx: SessionContext): Promise<AgentSession> {
   const binary = await findAgyBinary(ctx);
+  await assertAgyStructuredOutput(binary, ctx);
   const config = ctx.config ?? {};
   const instructions = await resolveInstructions(config.instructionsFile);
   let skills: AgySkills | null = null;
@@ -67,6 +70,7 @@ export async function createAntigravitySession(ctx: SessionContext): Promise<Age
  * `send()` starts a new one on the same conversation with `--conversation`.
  */
 class AntigravitySession implements AgentSession {
+  readonly controls: SessionControls;
   private _state: SessionState = "idle";
   private conversationId: string | null;
   private connection: AgyConnection | null = null;
@@ -100,6 +104,13 @@ class AntigravitySession implements AgentSession {
     instructions: string | null,
     skills: AgySkills | null,
   ) {
+    const stableJson = (value: unknown) => JSON.stringify(value, (_key, item: unknown) => item && typeof item === "object" && !Array.isArray(item) ? Object.fromEntries(Object.entries(item as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) : item);
+    this.controls = createSessionControls(this, { ...AGY_CONTROLS, structuredOutput: ctx.config?.outputSchema !== undefined }, {
+      sendMessage: async (message, options) => {
+        if (message.outputSchema && stableJson(message.outputSchema) !== stableJson(ctx.config?.outputSchema)) return { status: "unsupported", reason: "Antigravity output schema is fixed at session startup; restart/resume to change it" };
+        return { status: "ok", value: await this.send(message.content.map(part => part.type === "text" ? part.text : "").join("\n"), options) };
+      },
+    });
     this.cwd = ctx.cwd ?? process.cwd();
     this.conversationId = readAgyResumeId(ctx.sessionParams, this.cwd);
     this.instructions = instructions;
@@ -294,13 +305,14 @@ class AntigravitySession implements AgentSession {
     if (result) {
       const status = mapAgyTurnStatus(result.status);
       if (status === "completed") {
-        return { summary: result.response.trim() || null, ...this.usageOf(outcome), costUsd: null, status, errorCode: null, errorMessage: null };
+        return { summary: result.response.trim() || null, ...this.usageOf(outcome), ...(result.structuredOutput !== undefined ? { structuredOutput: result.structuredOutput } : {}), costUsd: null, status, errorCode: null, errorMessage: null };
       }
       const errorCode = status === "aborted"
         ? "aborted"
         : outcome.authRequired ? "auth_required" : classifyAgyFailure(result, outcome.agyError);
       return {
         summary: result.response.trim() || null,
+        ...(result.structuredOutput !== undefined ? { structuredOutput: result.structuredOutput } : {}),
         ...this.usageOf(outcome),
         costUsd: null,
         status,

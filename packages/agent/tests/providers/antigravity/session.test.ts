@@ -1,7 +1,7 @@
 import { access, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAntigravitySession } from "../../../src/providers/antigravity/session.js";
 import type { AgentSession, SessionContext, StreamEvent } from "../../../src/types.js";
 
@@ -95,7 +95,8 @@ describe("Antigravity session", () => {
     const argsFile = path.join(dir, "args.jsonl");
     const { session, events } = await open({ MOCK_AGY_BEHAVIOR: "slow", MOCK_AGY_DELAY_MS: "30000", MOCK_DUMP_ARGS_TO: argsFile }, { cwd: dir });
     const handle = await session.send("one");
-    setTimeout(() => void session.interrupt(), 200);
+    await vi.waitFor(() => expect(session.sessionId).toMatch(/^mock-conv-\d+$/), { timeout: 5000 });
+    await session.interrupt();
     const result = await handle.result;
     expect(result.status).toBe("aborted");
     const end = events.filter((e) => e.type === "turn_end").at(-1);
@@ -110,7 +111,8 @@ describe("Antigravity session", () => {
     const argsFile = path.join(dir, "args.jsonl");
     const { session } = await open({ MOCK_AGY_BEHAVIOR: "interrupt-exit", MOCK_AGY_DELAY_MS: "30000", MOCK_DUMP_ARGS_TO: argsFile }, { cwd: dir });
     const handle = await session.send("one");
-    setTimeout(() => void session.interrupt(), 200);
+    await vi.waitFor(() => expect(session.sessionId).toMatch(/^mock-conv-\d+$/), { timeout: 5000 });
+    await session.interrupt();
     expect((await handle.result).status).toBe("aborted");
     const conversation = session.sessionId;
     expect(conversation).toMatch(/^mock-conv-\d+$/);

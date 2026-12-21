@@ -22,7 +22,8 @@ describe("ProviderCapabilities", () => {
   });
 
   it("claude declares its capabilities", () => {
-    const caps = getProvider("claude").capabilities;
+    const { controlPlane, ...caps } = getProvider("claude").capabilities;
+    expect(controlPlane).toBeDefined();
     expect(caps).toEqual({
       sessionTitleRead: true,
       sessionTitleWrite: true,
@@ -127,12 +128,11 @@ describe("ProviderCapabilities", () => {
     }
   });
 
-  it("only claude supports per-task stop", () => {
-    // Claude's CLI exposes a `stop_task` control request; no other provider
-    // does, so stopTask() is a documented no-op ({stopped:false}) elsewhere.
+  it("claude and opencode declare native per-task stop upper bounds", () => {
+    // Effective OpenCode support additionally requires its version/schema gate.
     for (const name of listProviders()) {
       const caps = getProvider(name).capabilities;
-      const expected = name === "claude";
+      const expected = name === "claude" || name === "opencode";
       expect(caps.stopTask).toBe(expected);
     }
   });
@@ -212,7 +212,9 @@ describe("ProviderCapabilities", () => {
   });
 
   it("antigravity declares its capabilities", () => {
-    expect(getProvider("antigravity").capabilities).toEqual({
+    const { controlPlane, ...caps } = getProvider("antigravity").capabilities;
+    expect(controlPlane).toBeDefined();
+    expect(caps).toEqual({
       sessions: true,
       modelDiscovery: true,
       quotaProbing: false,
@@ -249,7 +251,9 @@ describe("ProviderCapabilities", () => {
   });
 
   it("openclaw has no capabilities", () => {
-    const caps = getProvider("openclaw").capabilities;
+    const { controlPlane, ...caps } = getProvider("openclaw").capabilities;
+    expect(controlPlane?.fork).toEqual([]);
+    expect(controlPlane?.resume).toBe(false);
     expect(Object.values(caps).every((v) => v === false)).toBe(true);
   });
 

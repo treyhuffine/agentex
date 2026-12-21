@@ -1,3 +1,4 @@
+import { ACP_CONTROLS } from "./controls.js";
 import type {
   AuthReport,
   AuthResolveContext,
@@ -70,7 +71,9 @@ export function acpProvider(config: AcpProviderConfig): ProviderModule {
   const provider: ProviderModule = {
     type: config.id,
     capabilities: {
+      controlPlane: ACP_CONTROLS,
       sessions: true,
+      resume: true,
       modelDiscovery: Boolean(config.models),
       quotaProbing: false,
       contextUsage: true,

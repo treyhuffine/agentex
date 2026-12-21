@@ -26,7 +26,9 @@ const HEAVY =
  *  index + codec leaf pair every provider ships, and nothing heavier. 54 since
  *  0.0.40: the Claude and Codex transcript readers share `utils/jsonl-lines`,
  *  a dependency-free leaf that replaces `node:readline` (a builtin, uncounted). */
-const BARREL_DIST_BUDGET = 54;
+// Native control-plane specification (docs/native-controls.md): seven small
+// contract/descriptor leaves are eager; native transports and SDKs stay lazy.
+const BARREL_DIST_BUDGET = 61;
 
 function isDenied(url: string): boolean {
   return (

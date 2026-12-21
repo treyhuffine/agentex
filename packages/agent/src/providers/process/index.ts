@@ -1,3 +1,4 @@
+import { UNSUPPORTED_CONTROLS } from "../../control-plane.js";
 import type { AuthResolveContext, AuthReport, ProviderModule } from "../../types.js";
 import { ensureCommandResolvable } from "../../utils/binary.js";
 
@@ -33,6 +34,7 @@ async function resolveProcessAuth(ctx?: AuthResolveContext): Promise<AuthReport>
 export const processProvider: ProviderModule = {
   type: "process",
   capabilities: {
+    controlPlane: UNSUPPORTED_CONTROLS,
     sessions: false,
     modelDiscovery: false,
     quotaProbing: false,

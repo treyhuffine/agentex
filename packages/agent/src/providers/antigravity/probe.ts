@@ -68,6 +68,7 @@ export async function probeAntigravityCapabilities(
         : {}),
     },
     capabilities: {
+      controlPlane: supported(protocolSupported && help.includes("--json-schema"), "Selected Antigravity CLI lacks --json-schema"),
       contextUsage: { supported: false, status: "degraded", reason: "Antigravity stream-json does not expose session context or capacity telemetry" },
       contextUsageRefresh: { supported: false, status: "degraded", reason: "Antigravity stream-json does not expose session context or capacity telemetry" },
       rateLimits: { supported: false, status: "degraded", reason: "Use provider.readRateLimits() for Antigravity account quotas" },

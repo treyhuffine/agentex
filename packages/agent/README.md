@@ -158,6 +158,8 @@ await manager.setApiKey("anthropic", apiKey, { cwd });
 
 OAuth uses `beginOAuth()` followed by `completeOAuth()`. Disconnect is capability-gated against the running OpenCode schema. The tested OpenCode 1.3.2 profile uses `DELETE /auth/{providerID}`. Unknown credential-ID schemas are reported unsupported instead of guessing which credential to delete.
 
+Native conversation fork, snapshot/revert, correlated steering, structured messages, live configuration and background process controls are exposed through the additive `sessionControls(session)` API. Check runtime capabilities before using native operations. See [native controls and provider support](docs/native-controls.md). Existing send and resume behavior is unchanged.
+
 Capabilities (sessions, modes, skills, workspaces, MCP, model discovery, quota probing, instructions, concurrent send, cancel queued messages, stop task) are declared on each module's `capabilities` field — check `provider.capabilities` to branch on what's supported. ACP providers set `dynamicCapabilities: true` (their real capability set is negotiated at the ACP `initialize` handshake). Skill-aware providers also report:
 
 - `skillInventory` — `"provider-init"` for Claude's runtime inventory, `"local-discovery"` for Codex, or `"none"`.
@@ -642,7 +644,7 @@ else console.log("Too late — the agent already drained it.");
 
 ### Stopping one background task
 
-A turn can spawn work that outlives it — a backgrounded shell (`next dev`, a test watcher) or an async subagent. For providers with `capabilities.stopTask = true` (Claude only), `session.stopTask(taskId)` kills **one** such task without disturbing the session or its other tasks. This is distinct from `interrupt()` (ends the whole active turn, and can't reach a detached background process) and `close()` (kills the entire session).
+A turn can spawn work that outlives it — a backgrounded shell (`next dev`, a test watcher) or an async subagent. For providers with `capabilities.stopTask = true` (Claude and a supported OpenCode runtime), `session.stopTask(taskId)` kills **one** such task without disturbing the session or its other tasks. This is distinct from `interrupt()` (ends the whole active turn, and can't reach a detached background process) and `close()` (kills the entire session).
 
 ```typescript
 // taskId comes from a background-task lifecycle event (see below).
@@ -650,7 +652,7 @@ const { stopped } = await session.stopTask(taskId);
 if (stopped) console.log("Asked the CLI to kill that task.");
 ```
 
-`stopTask()` is always callable. For providers with `stopTask = false` it returns `{ stopped: false }` immediately. For Claude it sends a `stop_task` control_request; the **CLI/harness** owns the process and performs the kill (the model is never in the loop). The acknowledgement carries no payload, so `stopped: true` just means "accepted" — an unknown or already-ended `taskId` (or a closed session) yields `{ stopped: false }`. The task's terminal status arrives asynchronously on the event stream as its next `task_updated` / `task_notification`.
+`stopTask()` is always callable. For providers with `stopTask = false` it returns `{ stopped: false }` immediately. Read `sessionControls(session).capabilities.stopTask` for effective support: OpenCode requires a proved v2.4.1+ experimental job-cancel API and verifies that the job belongs to this session before cancelling it. The typed control API returns unsupported when the native operation is unavailable. For Claude it sends a `stop_task` control_request; the **CLI/harness** owns the process and performs the kill (the model is never in the loop). The acknowledgement carries no payload, so `stopped: true` just means "accepted" — an unknown or already-ended `taskId` (or a closed session) yields `{ stopped: false }`. The task's terminal status arrives asynchronously on the event stream as its next `task_updated` / `task_notification`.
 
 Claude, Codex, OpenCode 2 and Antigravity advertise
 `capabilities.backgroundTaskEvents = true` and emit a first-class

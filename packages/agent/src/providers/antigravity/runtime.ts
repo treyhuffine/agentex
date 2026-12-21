@@ -1,3 +1,5 @@
+import { runChildProcess } from "../../utils/process.js";
+import { buildEnv, ensurePathInEnv } from "../../utils/env.js";
 import * as path from "node:path";
 import type { AgentMode, ProviderConfig, ProviderRuntimeContext } from "../../types.js";
 import { findBinary, type ResolvedBinary } from "../../utils/binary.js";
@@ -52,6 +54,7 @@ export function buildAgyArgs(
   options: { resumeId: string | null; model: string | null; skillArgs?: string[] },
 ): string[] {
   const args = ["--input-format", "stream-json", "--output-format", "stream-json"];
+  if (config.outputSchema) args.push("--json-schema", JSON.stringify(config.outputSchema));
   if (options.resumeId) args.push("--conversation", options.resumeId);
   if (options.model) args.push("--model", options.model);
   if (config.effort) args.push("--effort", config.effort);
@@ -76,4 +79,13 @@ export function readAgyResumeId(params: Record<string, unknown> | null | undefin
   const savedCwd = params["cwd"];
   if (typeof savedCwd === "string" && savedCwd && path.resolve(savedCwd) !== path.resolve(cwd)) return null;
   return id.trim();
+}
+
+/** Probe only CLI help; never invoke inference to discover schema support. */
+export async function assertAgyStructuredOutput(binary: ResolvedBinary, ctx: ProviderRuntimeContext): Promise<void> {
+  if (!ctx.config?.outputSchema) return;
+  const env = buildEnv(ctx.env);
+  ensurePathInEnv(env);
+  const result = await runChildProcess({ runId: "antigravity-schema-probe", command: binary.bin, args: [...binary.prefixArgs, "--help"], env, cwd: ctx.cwd ?? process.cwd(), timeoutSec: 5 });
+  if (!`${result.stdout}\n${result.stderr}`.includes("--json-schema")) throw new Error("Selected Antigravity CLI does not support --json-schema; update the native CLI");
 }

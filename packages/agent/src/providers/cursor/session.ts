@@ -1,3 +1,4 @@
+import { createSessionControls, UNSUPPORTED_CONTROLS } from "../../control-plane.js";
 import { unsupportedSessionTelemetry } from "../../telemetry/integration.js";
 import type { AgentSession, SessionContext } from "../../types.js";
 import { createExecBackedSession } from "../../sessions/exec-backed.js";
@@ -18,12 +19,14 @@ export async function createCursorSession(ctx: SessionContext): Promise<AgentSes
   } catch {
     // Non-fatal
   }
-  return unsupportedSessionTelemetry(createExecBackedSession({
+  const session = createExecBackedSession({
     providerType: "cursor",
     execute: (execCtx) => executeCursorProvider(execCtx, skills),
     sessionCodec: cursorSessionCodec,
     ctx,
     capabilities: { goals: EMULATED_GOAL_CAPABILITY },
     onClose: () => cleanupCursorSkills(skills),
-  }));
+  });
+  Object.defineProperty(session, "controls", { value: createSessionControls(session, { ...UNSUPPORTED_CONTROLS, resume: true }), enumerable: true });
+  return unsupportedSessionTelemetry(session);
 }

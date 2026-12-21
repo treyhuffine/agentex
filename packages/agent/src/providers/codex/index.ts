@@ -3,10 +3,12 @@ import { codexSessionCodec } from "./codec.js";
 import { resolveAuthForProvider } from "../../utils/auth.js";
 import { codexTranscriptOps } from "./transcript.js";
 import { codexGoalCapability } from "./goal-capability.js";
+import { codexControlCapabilities } from "./control-capability.js";
 
 export const codexProvider: ProviderModule = {
   type: "codex",
   capabilities: {
+    controlPlane: codexControlCapabilities,
     sessionTitleRead: true,
     sessionTitleWrite: true,
     nativeTitleGeneration: false,

@@ -1,3 +1,6 @@
+import { pathToFileURL } from "node:url";
+import { createSessionControls, type ControlCapabilities, type ControlResult, type SessionControls, type SessionMessage, type ConversationSnapshot, type LiveConfiguration } from "../../control-plane.js";
+import { OPENCODE_CONTROLS, supportsOpenCodeStructuredOutput, openCodeSchemaMethod } from "./controls.js";
 import { unsupportedSessionTelemetry } from "../../telemetry/integration.js";
 import { OpenCodeSubagentTracker } from "./subagents.js";
 import { createWholeListPlanTracker } from "../../utils/plan.js";
@@ -93,12 +96,18 @@ export async function createOpenCodeSession(ctx: SessionContext): Promise<AgentS
 }
 
 export class OpenCodeSession implements AgentSession {
+  private controlBusy = false;
+  private readonly controlAbort = new AbortController();
+  private controlSignal: AbortSignal | null = null;
+  private startupSignal: AbortSignal | null = null;
+  readonly controls: SessionControls;
+  private readonly controlCapabilities: ControlCapabilities = { ...OPENCODE_CONTROLS, revert: [], stopTask: false, structuredOutput: false };
   private _state: SessionState = "idle";
   private _sessionId: string | null = null;
   private server: OpenCodeServerHandle | null = null;
   private client: OpenCodeClient | null = null;
   private cwd = "";
-  private readonly model: { providerID: string; modelID: string } | null;
+  private model: { providerID: string; modelID: string } | null;
 
   private _turnActive = false;
   private _inFlight: Promise<TurnResult> | null = null;
@@ -145,6 +154,35 @@ export class OpenCodeSession implements AgentSession {
 
   constructor(private readonly ctx: SessionContext) {
     this.model = parseModel(ctx.config?.model);
+    this.controls = createSessionControls(this, this.controlCapabilities, {
+      snapshot: () => this.controlOperation(async () => ({ status: "ok", value: await this.nativeSnapshot() })),
+      fork: (boundary) => this.controlOperation(async () => {
+        const prefix = this.isV2 ? "/api/session" : "/session";
+        const body = boundary.kind === "latest" ? {} : this.isV2 ? { before: boundary.id } : { messageID: boundary.id };
+        const native = await this.controlRequest(`${prefix}/${encodeURIComponent(this._sessionId!)}/fork`, { method: "POST", body: JSON.stringify(body) });
+        const sessionId = str(v2DataRecord(native)["id"]);
+        if (!sessionId || sessionId === this._sessionId) throw new Error("OpenCode fork did not return a distinct native session id");
+        return { status: "ok", value: { sessionId } };
+      }),
+      revert: (boundary) => this.controlOperation(async () => {
+        const sessionPath = `/api/session/${encodeURIComponent(this._sessionId!)}`;
+        const current = v2DataRecord(await this.controlRequest(sessionPath));
+        if (current["id"] !== this._sessionId) throw new Error("Malformed native OpenCode session metadata");
+        // Even files:false can restore files from an earlier staged native revert.
+        // Refuse that state before issuing any mutation; conversation-only means no file restore.
+        if (current["revert"] != null) return { status: "unsupported", reason: "Resolve the existing native staged revert before a conversation-only revert" };
+        const path = `${sessionPath}/revert`;
+        await this.controlRequest(`${path}/stage`, { method: "POST", body: JSON.stringify({ messageID: boundary.id, files: false }) });
+        await this.controlRequest(`${path}/commit`, { method: "POST" });
+        const snapshot = await this.nativeSnapshot();
+        if (!snapshot.complete) throw new Error("Native revert readback exceeded the complete snapshot limit");
+        if (snapshot.entries.some(entry => entry.id === boundary.id)) throw new Error("Native revert readback still contains the excluded boundary");
+        return { status: "ok", value: { snapshot, filesRestored: false } };
+      }),
+      sendMessage: async (message, options) => ({ status: "ok", value: await this.sendContent(message, options) }),
+      reconfigure: (changes) => this.controlOperation(() => this.reconfigureNative(changes)),
+      stopTask: id => this.stopNativeTask(id),
+    });
     this._goals = new GoalController({
       providerType: "opencode",
       capability: EMULATED_GOAL_CAPABILITY,
@@ -154,6 +192,13 @@ export class OpenCodeSession implements AgentSession {
         if (this.ctx.onEvent) void Promise.resolve(this.ctx.onEvent(event)).catch(() => {});
       },
     });
+  }
+
+  private async controlOperation<T>(operation: () => Promise<ControlResult<T>>): Promise<ControlResult<T>> {
+    if (this.controlBusy) return { status: "rejected", code: "busy", reason: "A native control operation is already in progress" };
+    this.controlBusy = true;
+    this.controlSignal = AbortSignal.any([AbortSignal.timeout(10_000), this.controlAbort.signal]);
+    try { return await operation(); } finally { this.controlBusy = false; this.controlSignal = null; }
   }
 
   get sessionId(): string | null {
@@ -194,6 +239,27 @@ export class OpenCodeSession implements AgentSession {
   }
 
   async connect(): Promise<void> {
+    const startup = new AbortController();
+    const timer = setTimeout(() => startup.abort(new Error("OpenCode session startup timed out")), 30_000);
+    const onAbort = () => startup.abort(this.ctx.signal?.reason);
+    if (this.ctx.signal?.aborted) onAbort();
+    else this.ctx.signal?.addEventListener("abort", onAbort, { once: true });
+    this.startupSignal = startup.signal;
+    try {
+      startup.signal.throwIfAborted();
+      await this.connectInner();
+    } catch (error) {
+      await this.close();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      this.ctx.signal?.removeEventListener("abort", onAbort);
+      this.startupSignal = null;
+      this.client = this.server?.client ?? this.client;
+    }
+  }
+
+  private async connectInner(): Promise<void> {
     const config = this.ctx.config ?? {};
     const resolved = await findBinary("opencode", config.command);
     const ambientEnv = buildEnv(this.ctx.env);
@@ -223,11 +289,27 @@ export class OpenCodeSession implements AgentSession {
       this._skillConfigCleanup = null;
       throw error;
     }
-    this.client = this.server.client;
+    const nativeClient = this.server.client;
+    const startupSignal = this.startupSignal!;
+    // Inherit json()/ok() so their internal this.request also carries the startup deadline.
+    const startupClient = Object.create(nativeClient) as OpenCodeClient;
+    startupClient.request = (path, init = {}) => nativeClient.request(path, { ...init, signal: init.signal ? AbortSignal.any([init.signal, startupSignal]) : startupSignal });
+    this.client = startupClient;
+    const currentVersion = this.server.serverVersion?.match(/(?:^|v)(\d+)\.(\d+)\.(\d+)/);
+    const versionSupportsConversationRevert = !!currentVersion && (Number(currentVersion[1]) > 2 || Number(currentVersion[1]) === 2 && (Number(currentVersion[2]) > 4 || Number(currentVersion[2]) === 4 && Number(currentVersion[3]) >= 1));
+    this.controlCapabilities.revert = this.isV2 && versionSupportsConversationRevert ? ["before_message"] : [];
+    this.controlCapabilities.imageSources = this.isV2 ? ["url", "base64", "file"] : ["base64"];
 
     // Everything after acquiring the server must release it on failure, or the
     // pooled `opencode serve` process leaks (refCount stuck at 1 forever).
     try {
+      const document = await this.client.json(this.isV2 ? "/openapi.json" : "/doc").catch(() => null);
+      const has = (path: string, method: string) => openCodeSchemaMethod(document, path, method);
+      this.controlCapabilities.structuredOutput = !this.isV2 && supportsOpenCodeStructuredOutput(document);
+      this.controlCapabilities.stopTask = this.isV2 && versionSupportsConversationRevert && has("/api/experimental/job", "get") && has("/api/experimental/job/{id}/cancel", "post");
+      this.controlCapabilities.revert = this.isV2 && versionSupportsConversationRevert && has("/api/session/{sessionID}/revert/stage", "post") && has("/api/session/{sessionID}/revert/commit", "post") ? ["before_message"] : [];
+      if (config.outputSchema && !this.controlCapabilities.structuredOutput) throw new Error("Selected OpenCode protocol does not support native structured output schemas");
+      startupSignal.throwIfAborted();
       if (this.isV2) {
         const modelRef = await this.v2ModelRef(resumeId);
         const agent = this.selectedAgent();
@@ -998,7 +1080,63 @@ export class OpenCodeSession implements AgentSession {
   // Public API
   // -------------------------------------------------------------------------
 
+  private async controlRequest(path: string, init: RequestInit = {}): Promise<unknown> {
+    const response = await this.client!.request(path, { ...init, signal: this.controlSignal ?? AbortSignal.any([AbortSignal.timeout(10_000), this.controlAbort.signal]) });
+    if (response.status === 404 || response.status === 405) throw new Error("Native OpenCode operation is not supported by this server");
+    if (!response.ok) throw new Error(`Native OpenCode operation failed (${response.status})`);
+    return response.status === 204 ? null : response.json();
+  }
+
+  private async nativeSnapshot(): Promise<ConversationSnapshot> {
+    const entries: { id: string; kind: "message"; native: unknown }[] = [];
+    const pages: unknown[] = [];
+    let cursor: string | null = null;
+    const seen = new Set<string>();
+    for (let page = 0; page < 1000; page++) {
+      const path = this.isV2
+        ? `/api/session/${encodeURIComponent(this._sessionId!)}/message?limit=100&${cursor ? `cursor=${encodeURIComponent(cursor)}` : "order=asc"}`
+        : `/session/${encodeURIComponent(this._sessionId!)}/message?limit=100${cursor ? `&before=${encodeURIComponent(cursor)}` : ""}`;
+      const response = await this.client!.request(path, { signal: this.controlSignal ?? AbortSignal.any([AbortSignal.timeout(10_000), this.controlAbort.signal]) });
+      if (!response.ok) throw new Error(`OpenCode snapshot failed (${response.status})`);
+      const native: unknown = await response.json();
+      if (this.isV2 ? !Array.isArray(rec(native)?.["data"]) : !Array.isArray(native)) throw new Error("Malformed native OpenCode history response");
+      pages.push(native);
+      const messages = this.isV2 ? v2DataArray(native) : Array.isArray(native) ? native : [];
+      for (const message of messages) {
+        const object = rec(message);
+        const id = str(this.isV2 ? object?.["id"] : rec(object?.["info"])?.["id"]);
+        if (id) entries.push({ id, kind: "message", native: message });
+      }
+      cursor = this.isV2 ? str(rec(rec(native)?.["cursor"])?.["next"]) : response.headers.get("x-next-cursor");
+      if (!cursor) return { sessionId: this._sessionId!, native: pages, entries, complete: this.isV2 || messages.length < 100 };
+      if (seen.has(cursor)) throw new Error("OpenCode repeated a history pagination cursor");
+      seen.add(cursor);
+    }
+    return { sessionId: this._sessionId!, native: pages, entries, complete: false, cursor };
+  }
+
+  private async reconfigureNative(changes: LiveConfiguration) {
+    const model = changes.model === undefined ? this.model : parseModel(changes.model);
+    if (changes.model !== undefined && !model) return { status: "rejected" as const, code: "invalid_input" as const, reason: "OpenCode model must use provider/model syntax" };
+    if (changes.effort !== undefined && !model) return { status: "unsupported" as const, reason: "An explicit model is required for changing OpenCode effort" };
+    if (this.isV2) {
+      const prefix = `/api/session/${encodeURIComponent(this._sessionId!)}`;
+      if (changes.model !== undefined || changes.effort !== undefined) {
+        await this.controlRequest(`${prefix}/model`, { method: "POST", body: JSON.stringify({ model: { providerID: model!.providerID, id: model!.modelID, ...((changes.effort ?? this.variant) ? { variant: changes.effort ?? this.variant } : {}) } }) });
+      }
+      if (changes.modeId !== undefined) await this.controlRequest(`${prefix}/agent`, { method: "POST", body: JSON.stringify({ agent: changes.modeId }) });
+    }
+    this.ctx.config = { ...this.ctx.config, ...changes, ...(changes.effort !== undefined ? { modelVariant: undefined } : {}) };
+    this.model = model;
+    return { status: "ok" as const, value: { applied: changes, mode: "next_turn" as const } };
+  }
+
   async send(message: string, options?: SendOptions): Promise<SendHandle> {
+    return this.sendContent({ content: [{ type: "text", text: message }] }, options);
+  }
+
+  private async sendContent(message: SessionMessage, options?: SendOptions): Promise<SendHandle> {
+    if (this.controlBusy) throw new Error("Session is busy with a native control operation");
     if (this._state === "closed") throw new Error("Session is closed");
     if (this._draining) throw new Error("Session is draining — no new sends accepted");
     if (this._turnActive) {
@@ -1027,7 +1165,7 @@ export class OpenCodeSession implements AgentSession {
     if (this._state !== "closed") this._state = "idle";
   }
 
-  private async runTurn(message: string, options?: SendOptions): Promise<TurnResult> {
+  private async runTurn(message: SessionMessage, options?: SendOptions): Promise<TurnResult> {
     const startedAt = Date.now();
     if (!this._sessionId) {
       const outcome: TurnResult = {
@@ -1055,9 +1193,16 @@ export class OpenCodeSession implements AgentSession {
     const timer =
       timeoutSec && timeoutSec > 0 ? setTimeout(() => ac.abort("timeout"), timeoutSec * 1000) : null;
     const onAbort = (): void => ac.abort("aborted");
-    options?.signal?.addEventListener("abort", onAbort, { once: true });
+    if (options?.signal?.aborted) onAbort();
+    else options?.signal?.addEventListener("abort", onAbort, { once: true });
 
-    const body: Record<string, unknown> = { parts: [{ type: "text", text: message }] };
+    const parts = this.isV2 ? [] : message.content.map(part => {
+      if (part.type === "text") return part;
+      if (part.source.type !== "base64") throw new Error("Unsupported OpenCode v1 image source");
+      return { type: "file", mime: part.source.mediaType, url: `data:${part.source.mediaType};base64,${part.source.data}` };
+    });
+    const outputSchema = message.outputSchema ?? this.ctx.config?.outputSchema;
+    const body: Record<string, unknown> = { parts, ...(outputSchema ? { format: { type: "json_schema", schema: outputSchema } } : {}) };
     if (this.model) body["model"] = this.model;
     const variant = this.variant;
     if (variant) body["variant"] = variant;
@@ -1110,6 +1255,7 @@ export class OpenCodeSession implements AgentSession {
           if (term.incomplete && info) await this.emitIncompleteNote(info);
           outcome = {
             summary,
+            ...(info && "structured" in info ? { structuredOutput: info["structured"] } : {}),
             ...(usage ? { usage } : {}),
             costUsd,
             status: term.status,
@@ -1152,7 +1298,7 @@ export class OpenCodeSession implements AgentSession {
   }
 
   private async runV2Turn(
-    message: string,
+    message: SessionMessage,
     signal: AbortSignal,
   ): Promise<{ outcome: TurnResult; terminalRaw: Record<string, unknown> }> {
     const encodedId = encodeURIComponent(this._sessionId!);
@@ -1165,7 +1311,7 @@ export class OpenCodeSession implements AgentSession {
     const promptRes = await this.client!.request(`/api/session/${encodedId}/prompt`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text: message }),
+      body: JSON.stringify({ text: message.content.filter(p => p.type === "text").map(p => p.text).join("\n"), files: message.content.filter(p => p.type === "image").map(p => ({ uri: p.source.type === "base64" ? `data:${p.source.mediaType};base64,${p.source.data}` : p.source.type === "file" ? pathToFileURL(p.source.path).href : p.source.url })) }),
       signal,
     });
     if (!promptRes.ok) {
@@ -1437,9 +1583,22 @@ export class OpenCodeSession implements AgentSession {
     return { cancelled: false };
   }
 
-  async stopTask(_taskId: string): Promise<StopTaskResult> {
-    // OpenCode has no per-task stop control; capabilities.stopTask is false.
-    return { stopped: false };
+  private async stopNativeTask(id: string): Promise<ControlResult<{ accepted: boolean }>> {
+    const native = await this.controlRequest(`/api/experimental/job?sessionID=${encodeURIComponent(this._sessionId!)}&status=running&descendants=false`);
+    const jobs = rec(native)?.["data"];
+    if (!Array.isArray(jobs)) throw new Error("Malformed native OpenCode background job list");
+    const records = jobs.map(rec);
+    if (records.some(job => !str(job?.["id"]) || !str(job?.["sessionID"]) || !str(job?.["status"]))) throw new Error("Malformed native OpenCode background job identity");
+    const job = records.find(job => (job?.["id"] === id || job?.["childSessionID"] === id) && job["sessionID"] === this._sessionId && job["status"] === "running");
+    if (!job) return { status: "ok", value: { accepted: false } };
+    await this.controlRequest(`/api/experimental/job/${encodeURIComponent(String(job["id"]))}/cancel`, { method: "POST" });
+    return { status: "ok", value: { accepted: true } };
+  }
+
+  async stopTask(taskId: string): Promise<StopTaskResult> {
+    if (!this.controlCapabilities.stopTask || this._state === "closed") return { stopped: false };
+    try { const result = await this.stopNativeTask(taskId); return { stopped: result.status === "ok" && result.value.accepted }; }
+    catch { return { stopped: false }; }
   }
 
   setGoal(objective: string, options?: GoalOptions): Promise<SetGoalResult> {
@@ -1479,6 +1638,7 @@ export class OpenCodeSession implements AgentSession {
   }
 
   async close(): Promise<void> {
+    this.controlAbort.abort();
     this._state = "closed";
     this._inputAbort.abort("closed");
     await this.closeResumeTurn("cancelled", "Session closed", {}, "session_closed");

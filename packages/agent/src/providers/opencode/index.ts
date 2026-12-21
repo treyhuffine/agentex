@@ -1,3 +1,4 @@
+import { OPENCODE_CONTROLS } from "./controls.js";
 import type { ProviderModule, SessionContext, AgentSession } from "../../types.js";
 import { opencodeSessionCodec } from "./codec.js";
 import { resolveAuthForProvider } from "../../utils/auth.js";
@@ -6,6 +7,7 @@ import { EMULATED_GOAL_CAPABILITY } from "../../goals/index.js";
 export const opencodeProvider: ProviderModule = {
   type: "opencode",
   capabilities: {
+    controlPlane: OPENCODE_CONTROLS,
     sessions: true,
     modelDiscovery: true,
     quotaProbing: false,
@@ -23,7 +25,7 @@ export const opencodeProvider: ProviderModule = {
     planMode: true,
     concurrentSend: false,
     cancelQueuedMessage: false,
-    stopTask: false,
+    stopTask: true,
     // OpenCode 2: subagents from `experimental.job.updated`, plans from `todowrite`.
     backgroundTaskEvents: true,
     planEvents: true,

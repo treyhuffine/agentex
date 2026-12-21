@@ -1,3 +1,5 @@
+import { PI_CONTROLS } from "./controls.js";
+import { createSessionControls, type SessionMessage, type ControlResult, type SessionControls } from "../../control-plane.js";
 import { unsupportedSessionTelemetry } from "../../telemetry/integration.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import * as fs from "node:fs/promises";
@@ -25,6 +27,7 @@ import { resolveInstructions } from "../../utils/instructions.js";
 import { parsePiStreamLine } from "./parse.js";
 import { piSessionCodec } from "./codec.js";
 import { preparePiSkills } from "./skills.js";
+
 
 const PI_SESSIONS_DIR = path.join(os.homedir(), ".pi", "sessions");
 
@@ -56,12 +59,19 @@ export async function createPiSession(ctx: SessionContext): Promise<AgentSession
 
 /** @internal Exported for unit testing — not part of the public API. */
 export class PiSession implements AgentSession {
+  private controlBusy = false;
+  private controlDeadline = 0;
+  readonly controls: SessionControls;
+  private readonly _commands = new Map<string, { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  private _promptId: string | null = null;
+  private forkWorker: PiSession | null = null;
   private _state: SessionState = "idle";
   private proc: ChildProcess | null = null;
   private _sessionPath = "";
   private _lineBuffer = "";
 
   private _turnActive = false;
+  private terminalPending = false;
   private _turnText = "";
   private _pending: PendingTurn | null = null;
   private _inFlight: Promise<TurnResult> | null = null;
@@ -80,6 +90,57 @@ export class PiSession implements AgentSession {
   private readonly _goals: GoalController;
 
   constructor(private readonly ctx: SessionContext) {
+    this.controls = createSessionControls(this, PI_CONTROLS, {
+      snapshot: () => this.controlOperation(async () => {
+        const messages = await this.command("get_messages");
+        const forkMessages = await this.command("get_fork_messages");
+        if (!Array.isArray(messages["messages"]) || !Array.isArray(forkMessages["messages"])) throw new Error("Malformed native Pi history response");
+        const native = { ...messages, forkMessages };
+        const choices = Array.isArray(forkMessages["messages"]) ? forkMessages["messages"] as Array<Record<string, unknown>> : [];
+        const entries = choices.filter(message => typeof message["entryId"] === "string").map(message => ({ id: message["entryId"] as string, kind: "message" as const, native: message }));
+        return { status: "ok", value: { sessionId: this.sessionId!, native, entries, complete: true } };
+      }),
+      fork: (boundary) => this.controlOperation(async () => {
+        if (boundary.kind !== "before_message") return { status: "unsupported", reason: "Pi forks immediately before a selected user message" };
+        const originalPath = this._sessionPath;
+        const worker = new PiSession({ ...this.ctx, sessionParams: { sessionId: originalPath }, onEvent: undefined, onOutput: undefined, onLifecycle: undefined, signal: undefined });
+        this.forkWorker = worker;
+        try {
+          await worker.connect();
+          worker.controlDeadline = this.controlDeadline;
+          const fork = await worker.command("fork", { entryId: boundary.id });
+          if (fork["cancelled"] === true) return { status: "rejected", code: "invalid_boundary", reason: "Pi extension cancelled the native fork" };
+          const state = await worker.command("get_state");
+          const sessionId = state["sessionFile"];
+          if (typeof sessionId !== "string" || !sessionId || sessionId === originalPath) throw new Error("Pi fork did not return a distinct native session file");
+          return { status: "ok", value: { sessionId } };
+        } catch (error) {
+          if (error instanceof Error && /Invalid entry ID for forking/i.test(error.message)) return { status: "rejected", code: "invalid_boundary", reason: error.message };
+          throw error;
+        } finally { if (this.forkWorker === worker) this.forkWorker = null; await worker.close(); }
+      }),
+      sendMessage: async (message, options) => ({ status: "ok", value: await this.sendContent(message, options) }),
+      reconfigure: (changes) => this.controlOperation(async () => {
+        // Validate the whole batch before applying its first native operation.
+        const model = changes.model === undefined ? null : parseProviderModel(changes.model);
+        if (model && (!model.provider || !model.modelId)) return { status: "rejected", code: "invalid_input", reason: "Pi model must use provider/model syntax" };
+        if (changes.thinking !== undefined && !["off", "minimal", "low", "medium", "high", "xhigh"].includes(changes.thinking)) return { status: "rejected", code: "invalid_input", reason: "Unknown Pi thinking level" };
+        if (model) await this.command("set_model", { provider: model.provider, modelId: model.modelId });
+        if (changes.thinking !== undefined) await this.command("set_thinking_level", { level: changes.thinking });
+        const state = await this.command("get_state");
+        const applied = { ...changes };
+        if (changes.thinking !== undefined) {
+          if (typeof state["thinkingLevel"] !== "string") throw new Error("Pi did not report its effective thinking level");
+          applied.thinking = state["thinkingLevel"];
+        }
+        if (model) {
+          const observed = state["model"] as { provider?: string; id?: string } | undefined;
+          if (!observed?.provider || !observed.id) throw new Error("Pi did not report its effective model");
+          applied.model = `${observed.provider}/${observed.id}`;
+        }
+        return { status: "ok", value: { applied, mode: "live" } };
+      }),
+    });
     this._goals = new GoalController({
       providerType: "pi",
       capability: EMULATED_GOAL_CAPABILITY,
@@ -91,6 +152,13 @@ export class PiSession implements AgentSession {
         this._eventChain = this._eventChain.then(() => handler(event)).catch(() => {});
       },
     });
+  }
+
+  private async controlOperation<T>(operation: () => Promise<ControlResult<T>>): Promise<ControlResult<T>> {
+    if (this.controlBusy) return { status: "rejected", code: "busy", reason: "A native control operation is already in progress" };
+    this.controlBusy = true;
+    this.controlDeadline = Date.now() + 10_000;
+    try { return await operation(); } finally { this.controlBusy = false; this.controlDeadline = 0; }
   }
 
   get sessionId(): string | null {
@@ -191,7 +259,20 @@ export class PiSession implements AgentSession {
     } catch {
       return;
     }
-    if (obj && typeof obj === "object" && (obj as Record<string, unknown>)["type"] === "response") return;
+    if (obj && typeof obj === "object" && (obj as Record<string, unknown>)["type"] === "response") {
+      const response = obj as Record<string, unknown>;
+      const id = typeof response["id"] === "string" ? response["id"] : "";
+      const pending = this._commands.get(id);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this._commands.delete(id);
+        if (response["success"] === false) pending.reject(new Error(/unknown command/i.test(String(response["error"])) ? `Not supported: ${String(response["error"])}` : String(response["error"] ?? "Pi command failed")));
+        else pending.resolve(response["data"] && typeof response["data"] === "object" ? response["data"] as Record<string, unknown> : {});
+      } else if (id === this._promptId && response["success"] === false) {
+        this.failPending(String(response["error"] ?? "Pi prompt rejected"));
+      }
+      return;
+    }
 
     const ev = parsePiStreamLine(line);
     if (!ev) return;
@@ -202,6 +283,11 @@ export class PiSession implements AgentSession {
     if (ev.type === "result" && this._staleEnds > 0) {
       this._staleEnds--;
       return;
+    }
+
+    if (ev.type === "result") {
+      if (this.terminalPending) return;
+      this.terminalPending = true;
     }
 
     // Only accumulate/emit while a turn is active so stragglers from a finished
@@ -256,6 +342,8 @@ export class PiSession implements AgentSession {
   }
 
   private failPending(message: string): void {
+    for (const pending of this._commands.values()) { clearTimeout(pending.timer); pending.reject(new Error(message)); }
+    this._commands.clear();
     if (this._pending && !this._pending.settled) this.resolveTurn("failed", message);
   }
 
@@ -263,7 +351,28 @@ export class PiSession implements AgentSession {
   // Public API
   // -------------------------------------------------------------------------
 
+  private command(type: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    if (!this.proc?.stdin || this.proc.stdin.destroyed) return Promise.reject(new Error("Pi transport is closed"));
+    const id = uuidv7();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this._commands.delete(id); reject(new Error(`Pi ${type} timed out`)); }, this.controlDeadline ? Math.max(1, this.controlDeadline - Date.now()) : 10_000);
+      this._commands.set(id, { resolve, reject, timer });
+      try { this.proc!.stdin!.write(JSON.stringify({ id, type, ...params }) + "\n"); }
+      catch (error) { clearTimeout(timer); this._commands.delete(id); reject(error instanceof Error ? error : new Error(String(error))); }
+    });
+  }
+
   async send(message: string, options?: SendOptions): Promise<SendHandle> {
+    return this.sendContent({ content: [{ type: "text", text: message }] }, options);
+  }
+
+  private async sendContent(content: SessionMessage, options?: SendOptions): Promise<SendHandle> {
+    const message = content.content.filter(p => p.type === "text").map(p => p.text).join("\n");
+    const images = content.content.filter(p => p.type === "image").map(p => {
+      if (p.source.type !== "base64") throw new Error("Unsupported Pi image source");
+      return { type: "image", data: p.source.data, mimeType: p.source.mediaType };
+    });
+    if (this.controlBusy) throw new Error("Session is busy with a native control operation");
     if (this._state === "closed") throw new Error("Session is closed");
     if (this._draining) throw new Error("Session is draining — no new sends accepted");
     if (this._turnActive) {
@@ -273,6 +382,7 @@ export class PiSession implements AgentSession {
 
     const uuid = uuidv7();
     this._turnActive = true;
+    this.terminalPending = false;
     this._turnText = "";
     this._state = "thinking";
 
@@ -295,7 +405,8 @@ export class PiSession implements AgentSession {
     });
     this._inFlight = result;
 
-    this.proc.stdin.write(JSON.stringify({ id: uuid, type: "prompt", message }) + "\n");
+    this._promptId = uuid;
+    this.proc.stdin.write(JSON.stringify({ id: uuid, type: "prompt", message, ...(images.length ? { images } : {}) }) + "\n");
     return { uuid, result };
   }
 
@@ -307,7 +418,7 @@ export class PiSession implements AgentSession {
     // never acks — and then swallow the eventual stale `agent_end`.
     this._pendingStatus = status;
     this._pendingMessage = status === "timeout" ? "Turn exceeded its timeout" : "Turn aborted";
-    void this.interrupt();
+    this.writeAbort();
     if (this._graceTimer) clearTimeout(this._graceTimer);
     const graceMs = (this.ctx.config?.graceSec ?? 5) * 1000;
     this._graceTimer = setTimeout(() => {
@@ -339,6 +450,11 @@ export class PiSession implements AgentSession {
   }
 
   async interrupt(): Promise<void> {
+    if (this._pending && !this._pending.settled) this.onTurnInterrupt("aborted");
+    else this.writeAbort();
+  }
+
+  private writeAbort(): void {
     if (this.proc?.stdin && !this.proc.stdin.destroyed) {
       try {
         this.proc.stdin.write(JSON.stringify({ type: "abort" }) + "\n");
@@ -362,6 +478,9 @@ export class PiSession implements AgentSession {
 
   async close(): Promise<void> {
     this._state = "closed";
+    const worker = this.forkWorker;
+    this.forkWorker = null;
+    this.failPending("Pi session closed");
     const proc = this.proc;
     this.proc = null;
     if (proc && !proc.killed) {
@@ -371,5 +490,6 @@ export class PiSession implements AgentSession {
         /* ignore */
       }
     }
+    await worker?.close();
   }
 }

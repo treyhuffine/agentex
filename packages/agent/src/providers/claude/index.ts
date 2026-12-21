@@ -4,6 +4,7 @@ import { claudeSessionCodec } from "./codec.js";
 import { buildEnv, ensurePathInEnv } from "../../utils/env.js";
 import { claudeTranscriptOps } from "./transcript.js";
 import { claudeGoalCapability } from "./goal-capability.js";
+import { claudeControlCapabilities } from "./control-capabilities.js";
 
 async function checkQuota(ctx: QuotaContext): Promise<QuotaStatus> {
   const env = buildEnv(ctx.env);
@@ -19,6 +20,7 @@ async function checkQuota(ctx: QuotaContext): Promise<QuotaStatus> {
 export const claudeProvider: ProviderModule = {
   type: "claude",
   capabilities: {
+    controlPlane: claudeControlCapabilities,
     sessionTitleRead: true,
     sessionTitleWrite: true,
     nativeTitleGeneration: true,

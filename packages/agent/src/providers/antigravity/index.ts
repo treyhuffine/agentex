@@ -1,3 +1,4 @@
+import { AGY_CONTROLS } from "./controls.js";
 import type { AgentSession, ProviderModule, SessionContext } from "../../types.js";
 import { resolveAuthForProvider } from "../../utils/auth.js";
 import { antigravitySessionCodec } from "./codec.js";
@@ -14,6 +15,7 @@ import { antigravitySessionCodec } from "./codec.js";
 export const antigravityProvider: ProviderModule = {
   type: "antigravity",
   capabilities: {
+    controlPlane: AGY_CONTROLS,
     sessions: true,
     modelDiscovery: true,
     quotaProbing: false,

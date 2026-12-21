@@ -15,12 +15,17 @@ class MockAgent {
     this.connection = connection;
     this.pending = new Map();
     this.lastModeId = null;
+    this.configOptions = [
+      { id: "native-model", name: "Model", category: "model", type: "select", currentValue: "model-a", options: [{ value: "model-a", name: "A" }, { value: "model-b", name: "B" }] },
+      { id: "native-thinking", name: "Thinking", category: "thought_level", type: "select", currentValue: "low", options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] },
+    ];
   }
 
   async initialize() {
+    if (process.env.MOCK_ACP_HANG_INITIALIZE) await new Promise(() => {});
     return {
       protocolVersion: acp.PROTOCOL_VERSION,
-      agentCapabilities: { loadSession: true },
+      agentCapabilities: { loadSession: true, ...(process.env.MOCK_ACP_CONTROLS ? { promptCapabilities: { image: true } } : {}) },
     };
   }
 
@@ -39,6 +44,7 @@ class MockAgent {
     }
     return {
       sessionId,
+      ...(process.env.MOCK_ACP_CONTROLS ? { configOptions: this.configOptions } : {}),
       modes: {
         currentModeId: "default",
         availableModes: [
@@ -58,11 +64,19 @@ class MockAgent {
     return {};
   }
 
+  async setSessionConfigOption(params) {
+    const option = this.configOptions.find(option => option.id === params.configId);
+    if (!option || !option.options.some(item => item.value === params.value)) throw new Error("Invalid native config value");
+    option.currentValue = params.value;
+    return { configOptions: this.configOptions };
+  }
+
   async cancel(params) {
     this.pending.get(params.sessionId)?.abort();
   }
 
   async prompt(params) {
+    if (process.env.MOCK_ACP_CRASH_PROMPT) process.exit(2);
     const sessionId = params.sessionId;
     const text = (params.prompt ?? []).map((p) => (p && p.type === "text" ? p.text : "")).join(" ");
     if (process.env.MOCK_ACP_CONTEXT) await this.connection.sessionUpdate({ sessionId, update: {
@@ -93,7 +107,7 @@ class MockAgent {
       sessionId,
       update: {
         sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: `[mode=${this.lastModeId ?? "none"}] Hello from mock. ` },
+        content: { type: "text", text: `[mode=${this.lastModeId ?? "none"}] Hello from mock. ${process.env.MOCK_ACP_CONTROLS ? `[images=${params.prompt.filter(part => part.type === "image").length}]` : ""}` },
       },
     });
     await this.connection.sessionUpdate({

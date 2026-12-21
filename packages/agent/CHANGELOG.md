@@ -1,3 +1,9 @@
+## Unreleased - Native session control plane
+
+- Add typed provider-neutral native fork, snapshot/revert, expected-turn steering, structured persistent messages, reconfiguration and background process controls, with runtime capability contracts and typed unsupported results.
+- Keep string sends, queue behavior, native resume, saved history, model changes, plans and background events backward compatible. Conversation revert never claims to restore files.
+- Add a shared provider conformance suite and [native control documentation and support matrix](docs/native-controls.md). No package version bump or publication is included.
+
 ## 0.0.60 - Personal repository metadata
 
 - Update the repository, homepage and issue links to `treyhuffine/agentex` after the GitHub ownership transfer. No runtime changes.

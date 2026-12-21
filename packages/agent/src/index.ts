@@ -3,6 +3,8 @@ export async function generateTitle(...args: Parameters<typeof import("./titles.
 }
 export type { NativeTitleOptions, FallbackTitleContext, GenerateTitleOptions, GeneratedTitle } from "./titles.js";
 // Functions
+export { sessionControls, restartSession, createSessionControls, UNSUPPORTED_CONTROLS } from "./control-plane.js";
+export type { ControlResult, ControlCapabilities, ControlHooks, SessionControls, ForkBoundary, RevertBoundary, SessionMessage, MessagePart, ConversationSnapshot, BackgroundProcess, LiveConfiguration, RestartConfiguration } from "./control-plane.js";
 export { getProvider, listProviders, registerProvider } from "./registry.js";
 export {
   defineDerivedProvider,
