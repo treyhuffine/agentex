@@ -1043,7 +1043,7 @@ export class CodexSessionImpl implements AgentSession {
       if (this.ctx.config?.serviceTier !== undefined || this.ctx.config?.mcpServers !== undefined || this.ctx.config?.strictMcpConfig === true) resumeParams["cwd"] = this.cwd;
       if (this.instructions) resumeParams["developerInstructions"] = this.instructions;
       try {
-        const res = await this.startupRpc("thread/resume", resumeParams);
+        const res = await this.resumeThread(resumeParams);
         await this.verifyWorkingDirectory(res);
         await this.observeSelectedServiceTier(res);
         const thread = asObj(res, "thread");
@@ -1125,6 +1125,19 @@ export class CodexSessionImpl implements AgentSession {
     const thread = asObj(res, "thread");
     this._threadId = str(thread, "id") || str(thread, "sessionId") || null;
     this._expectedThreadId = this._threadId;
+  }
+
+  private async resumeThread(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    // Codex keeps the context. We only need metadata from the reply, which
+    // otherwise includes every turn in one potentially huge JSON line.
+    try {
+      return await this.startupRpc("thread/resume", { ...params, excludeTurns: true });
+    } catch (err) {
+      // A strict older server can reject the new field. Retry that request
+      // once, preserving the thread and all of its overrides.
+      if (!(err instanceof Error) || !/^JSON-RPC error -3260[02]: .*\bexcludeTurns\b/i.test(err.message)) throw err;
+      return this.startupRpc("thread/resume", params);
+    }
   }
 
   private startupRpc(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -1552,8 +1565,14 @@ export class CodexSessionImpl implements AgentSession {
       try { void this.ctx.onOutput("stdout", chunk); } catch { /* swallow */ }
     }
 
-    this._lineBuffer += chunk;
-    const lines = this._lineBuffer.split("\n");
+    // Only scan new bytes. Splitting the accumulated prefix on every chunk
+    // makes a large, fragmented RPC response quadratic to read.
+    const lines = chunk.split("\n");
+    if (lines.length === 1) {
+      this._lineBuffer += chunk;
+      return;
+    }
+    lines[0] = this._lineBuffer + lines[0];
     this._lineBuffer = lines.pop() ?? "";
 
     for (const line of lines) {
