@@ -6,6 +6,8 @@ export const acpControlCapabilities: ControlCapabilities = {
   resume: true,
   imageSources: ["base64"],
   liveConfiguration: ["modeId", "model", "thinking"],
+  // The one setting a conversation reopens with. The others change live.
+  restartConfiguration: ["modeId"],
   terminalStatus: "native",
   approvalsSurviveRestart: false,
 };

@@ -6,6 +6,7 @@ import type { OpenCodeClient } from "../../../src/providers/opencode/client.js";
 import { openCodeFeatures, readOpenCodeFeatures } from "../../../src/providers/opencode/controls.js";
 import { openCodeConversations } from "../../../src/providers/opencode/conversations.js";
 import { OpenCodeSession } from "../../../src/providers/opencode/http-session.js";
+import { defaultV2Agent } from "../../../src/providers/opencode/v2.js";
 
 const { acquire } = vi.hoisted(() => ({ acquire: vi.fn() }));
 vi.mock("../../../src/providers/opencode/runtime.js", async (original) => ({ ...(await original<object>()), acquireOpenCodeRuntime: acquire }));
@@ -135,14 +136,25 @@ describe("OpenCode live controls", () => {
   });
 
   it("sends OpenCode 1 images and a schema with the message", async () => {
-    const { session, calls } = openSession({ "POST /session/source/message": { info: { id: "r", role: "assistant", finish: "stop", structured: { answer: "native" } }, parts: [{ type: "text", text: "done" }] } }, false);
+    const { session, calls } = openSession({ "POST /session/source/message": { info: { id: "r", parentID: "prompt", role: "assistant", finish: "stop", structured: { answer: "native" } }, parts: [{ type: "text", text: "done" }] } }, false);
     const schema = { type: "object" };
     const { result } = await session.send({ content: [{ type: "text", text: "look" }, { type: "image", source: { type: "base64", mediaType: "image/png", data: "AAAA" } }], outputSchema: schema });
-    expect(await result).toMatchObject({ status: "completed", structuredOutput: { answer: "native" } });
+    expect(await result).toMatchObject({ status: "completed", structuredOutput: { answer: "native" }, conversationTurnId: "prompt" });
     expect(calls.find((call) => call.method === "POST")!.body).toMatchObject({
       parts: [{ type: "text", text: "look" }, { type: "file", mime: "image/png", url: "data:image/png;base64,AAAA" }], format: { type: "json_schema", schema },
     });
     await session.close();
+  });
+});
+
+describe("OpenCode's default mode", () => {
+  it("is the first one a person can pick, other than plan", async () => {
+    const pick = (...agents: object[]) => defaultV2Agent({ json: async <T>() => ({ data: agents }) as T });
+    const plan = { id: "plan", mode: "primary" }, build = { id: "build", mode: "primary" };
+    expect(await pick({ id: "title", mode: "primary", hidden: true }, { id: "general", mode: "subagent" }, plan, build)).toBe("build");
+    // OpenCode puts the person's own default first.
+    expect(await pick({ id: "mine", mode: "all" }, build, plan)).toBe("mine");
+    expect(await pick(plan)).toBeUndefined();
   });
 });
 

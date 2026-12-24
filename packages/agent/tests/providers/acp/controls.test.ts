@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import path from "node:path";
+import { restartSession } from "../../../src/control-plane.js";
 import { acpProvider } from "../../../src/providers/acp/index.js";
 import type { AgentSession, SessionContext } from "../../../src/types.js";
 
@@ -14,7 +15,7 @@ async function withSession(env: Record<string, string>, run: (session: AgentSess
 
 describe("ACP live controls", () => {
   it("offers only what the agent says it has", () => withSession({}, async (session) => {
-    expect(session.controls!.capabilities).toMatchObject({ imageSources: [], liveConfiguration: ["modeId"], steering: false, resume: true });
+    expect(session.controls!.capabilities).toMatchObject({ imageSources: [], liveConfiguration: ["modeId"], restartConfiguration: ["modeId"], steering: false, resume: true });
     await expect(session.send({ content: [image] })).rejects.toMatchObject({ code: "unsupported_message" });
     expect(await session.controls!.reconfigure({ model: "model-b" })).toMatchObject({ status: "unsupported" });
     expect(await session.controls!.reconfigure({ modeId: "missing" })).toMatchObject({ status: "rejected", code: "invalid_input" });
@@ -23,15 +24,39 @@ describe("ACP live controls", () => {
   }));
 
   it("sends images and changes settings by the agent's own ids", () => withSession({ MOCK_ACP_CONTROLS: "1" }, async (session) => {
-    expect(session.controls!.capabilities).toMatchObject({ imageSources: ["base64"], liveConfiguration: ["modeId", "model", "thinking"] });
+    expect(session.controls!.capabilities).toMatchObject({ imageSources: ["base64"], liveConfiguration: ["model", "modeId", "thinking"], restartConfiguration: ["modeId"] });
     expect(await session.controls!.reconfigure({ model: "model-b", thinking: "high" })).toEqual({ status: "ok", value: { mode: "live", applied: { model: "model-b", thinking: "high" } } });
     expect((await (await session.send({ content: [{ type: "text", text: "look" }, image] })).result).summary).toContain("images=1");
   }));
 
-  it("checks every value before changing any", () => withSession({ MOCK_ACP_CONTROLS: "1" }, async (session) => {
-    expect(await session.controls!.reconfigure({ model: "model-b", thinking: "enormous" })).toMatchObject({ status: "rejected", code: "invalid_input", reason: expect.stringContaining("enormous") });
+  it("refuses a value the agent doesn't offer before changing anything", () => withSession({ MOCK_ACP_CONTROLS: "1" }, async (session) => {
+    expect(await session.controls!.reconfigure({ modeId: "plan", thinking: "enormous" })).toMatchObject({ status: "rejected", code: "invalid_input", reason: expect.stringContaining("enormous") });
+    expect(await session.controls!.reconfigure({ model: "missing", thinking: "high" })).toMatchObject({ status: "rejected", code: "invalid_input", reason: expect.stringContaining("missing") });
     expect(session.controls!.configuration).toEqual({});
+    expect((await (await session.send("hello")).result).summary).toContain("mode=none");
   }));
+
+  it("changes the model first, because it decides what else is on offer", () => withSession({ MOCK_ACP_CONTROLS: "1", MOCK_ACP_MODEL_LEVELS: "1" }, async (session) => {
+    // "max" exists only on the new model, which would also reset a level chosen before it.
+    expect(await session.controls!.reconfigure({ thinking: "max", model: "model-b" })).toEqual({ status: "ok", value: { mode: "live", applied: { model: "model-b", thinking: "max" } } });
+    expect(await session.controls!.reconfigure({ thinking: "max", model: "model-a" })).toMatchObject({ status: "failed", code: "partially_applied", mayHaveApplied: true });
+  }));
+
+  it("reopens a conversation in another mode, and says what a restart can't carry over", async () => {
+    const context: SessionContext = { env: { MOCK_ACP_CONTROLS: "1" } };
+    const session = await provider.createSession!(context);
+    const restarted = await restartSession(provider, session, context, { modeId: "plan" });
+    expect(restarted.status).toBe("ok");
+    if (restarted.status !== "ok") return;
+    expect((await (await restarted.value.session.send("hello")).result).summary).toContain("mode=plan");
+    await restarted.value.session.close();
+    await withSession(context.env!, async (live) => {
+      expect(await restartSession(provider, live, context, { model: "model-b" })).toMatchObject({ status: "unsupported", reason: expect.stringContaining("reconfigure()") });
+      await live.controls!.reconfigure({ model: "model-b" });
+      expect(await restartSession(provider, live, context, { modeId: "plan" })).toMatchObject({ status: "unsupported", reason: expect.stringContaining("lose the model") });
+      expect(live.state).toBe("idle");
+    });
+  });
 
   it("reports what the agent settled on", () => withSession({ MOCK_ACP_CONTROLS: "1", MOCK_ACP_SETTLE: "native-thinking" }, async (session) => {
     expect(await session.controls!.reconfigure({ thinking: "high" })).toMatchObject({ status: "ok", value: { applied: { thinking: "low" } } });

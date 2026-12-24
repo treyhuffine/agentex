@@ -74,6 +74,7 @@ describe.skipIf(!installed(command))("real Pi controls", () => {
     const session = await start();
     await say(session, "SETTINGS one");
     expect(await session.controls!.reconfigure({ model: "fake/two" })).toMatchObject({ status: "unsupported", reason: expect.stringContaining("restartSession") });
+    expect(await restartSession(pi, session, context, { planMode: true })).toMatchObject({ status: "unsupported", reason: expect.stringContaining("planMode") });
     const restarted = ok(await restartSession(pi, session, context, { model: "fake/two", thinking: "low" }));
     open.add(restarted.session);
     await say(restarted.session, "SETTINGS two");

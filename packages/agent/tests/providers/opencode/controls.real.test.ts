@@ -52,9 +52,11 @@ describe.each(versions)("real OpenCode controls (OpenCode 2: $v2)", ({ v2, comma
 
   it("reads and forks a conversation that is still open", async () => {
     const session = await start();
-    for (const prompt of ["ALPHA", "BRAVO", "CHARLIE"]) expect((await say(session, prompt)).status).toBe("completed");
+    const answers = [];
+    for (const prompt of ["ALPHA", "BRAVO", "CHARLIE"]) answers.push(await say(session, prompt));
     const id = session.sessionId!;
     const { turns, complete } = ok(await conversations.read(id, context));
+    expect(answers.map(({ status, conversationTurnId }) => ({ status, id: conversationTurnId }))).toEqual(turns.map(({ id }) => ({ status: "completed", id })));
     expect({ prompts: turns.map((turn) => turn.prompt), complete }).toEqual({ prompts: ["ALPHA", "BRAVO", "CHARLIE"], complete: true });
     expect(turns.every((turn) => turn.messageIds.length >= 2)).toBe(true);
 
@@ -128,6 +130,22 @@ describe.each(versions)("real OpenCode controls (OpenCode 2: $v2)", ({ v2, comma
     expect(tools(third)).toEqual(tools(second));
   }, 60_000);
 
+  it("leaves plan mode with a restart", async () => {
+    const planning = { ...context, config: { ...context.config, planMode: true } };
+    const session = await start(planning);
+    const write = async (from: AgentSession, name: string) => {
+      const file = join(box.cwd, name);
+      // OpenCode 1 calls the argument filePath, and OpenCode 2 path.
+      model.callTool("write", { filePath: file, path: file, content: "x" });
+      expect((await say(from, `write ${name}`)).status).toBe("completed");
+      return existsSync(file);
+    };
+    expect(await write(session, "planning.txt")).toBe(false);
+    const restarted = ok(await restartSession(opencode, session, planning, { planMode: false }));
+    open.add(restarted.session);
+    expect(await write(restarted.session, "building.txt")).toBe(true);
+  }, 60_000);
+
   it("sends an image, and an output schema where OpenCode has one", async () => {
     const session = await start();
     const { result } = await session.send({ content: [{ type: "text", text: "PICTURE" }, { type: "image", source: { type: "base64", mediaType: "image/png", data: PIXEL } }] });
@@ -138,6 +156,8 @@ describe.each(versions)("real OpenCode controls (OpenCode 2: $v2)", ({ v2, comma
     if (v2) {
       await expect(session.send(structured)).rejects.toMatchObject({ code: "unsupported_message" });
       await expect(start({ config: { outputSchema: ANSWER_SCHEMA } })).rejects.toThrow(/doesn't support output schemas/);
+      expect(await restartSession(opencode, session, context, { outputSchema: ANSWER_SCHEMA })).toMatchObject({ status: "unsupported", reason: expect.stringContaining("outputSchema") });
+      expect(session.state).toBe("idle");
     } else {
       expect(await (await session.send(structured)).result).toMatchObject({ status: "completed", structuredOutput: { answer: "yes" } });
     }

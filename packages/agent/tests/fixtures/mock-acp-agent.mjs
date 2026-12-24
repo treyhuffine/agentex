@@ -70,6 +70,11 @@ class MockAgent {
     if (!option || !option.options.some(item => item.value === params.value)) throw new Error("Invalid native config value");
     // An agent can settle on something close to what was asked.
     option.currentValue = process.env.MOCK_ACP_SETTLE === params.configId ? option.options[0].value : params.value;
+    // Each model can have its own thinking levels, and picking one starts over at its default.
+    if (process.env.MOCK_ACP_MODEL_LEVELS && params.configId === "native-model") {
+      const levels = params.value === "model-b" ? ["low", "max"] : ["low", "high"];
+      Object.assign(this.configOptions.find(item => item.id === "native-thinking"), { currentValue: "low", options: levels.map(value => ({ value, name: value })) });
+    }
     return { configOptions: this.configOptions };
   }
 

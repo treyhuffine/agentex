@@ -18,7 +18,7 @@ import type {
   TurnResult,
 } from "../types.js";
 import { createSessionControls, stopTaskWith, UNSUPPORTED_CONTROLS, type SessionControls } from "../control-plane.js";
-import { checkMessage, messageText, type SessionMessage } from "../messages.js";
+import { checkMessage, messageText, unsentTurn, type SessionMessage } from "../messages.js";
 import { GoalController, EMULATED_GOAL_CAPABILITY } from "../goals/index.js";
 import { uuidv7 } from "../utils/uuid.js";
 
@@ -88,6 +88,7 @@ class ExecBackedSession implements AgentSession {
     if (this._state === "closed") throw new Error("Session is closed");
     if (this.draining) throw new Error("Session is draining");
     if (this.inFlight) throw new Error(`${this.options.providerType} session is busy`);
+    if (sendOptions?.signal?.aborted) return { uuid: uuidv7(), result: Promise.resolve(unsentTurn()) };
     const uuid = uuidv7();
     const result = this.run(message, sendOptions);
     this.inFlight = result;

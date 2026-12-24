@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { getProvider, providerConversations, restartSession, type AgentSession, type SessionContext, type StreamEvent } from "../../../src/index.js";
 import { ANSWER_SCHEMA, installed, ok, PIXEL, sandbox, startFakeModel, type FakeModel } from "../../fixtures/fake-model.js";
@@ -41,7 +43,7 @@ describe.skipIf(!installed("claude"))("real Claude Code controls", () => {
     for (const prompt of ["ALPHA", "BRAVO", "CHARLIE"]) {
       const { uuid, result } = await session.send(prompt);
       uuids.push(uuid);
-      expect((await result).status).toBe("completed");
+      expect(await result).toMatchObject({ status: "completed", conversationTurnId: uuid });
     }
     const id = session.sessionId!;
     const { turns, complete } = ok(await conversations.read(id, context));
@@ -122,6 +124,57 @@ describe.skipIf(!installed("claude"))("real Claude Code controls", () => {
     expect((await result).status).toBe("aborted");
     expect((await say(session, "carry on")).status).toBe("completed");
     expect(ok(await conversations.read(session.sessionId!, context)).turns.map((turn) => turn.prompt)).toEqual(["HOLD and stop", "carry on"]);
+  }, 30_000);
+
+  it("gives a message that waited its own answer, and won't restart before it", async () => {
+    const session = await start();
+    const first = await session.send("HOLD the first");
+    await model.waitFor((request) => request.conversation.includes("HOLD the first"));
+    const second = await session.send("WAITED");
+    const givenUp = new AbortController();
+    const third = await session.send("NEVERSENT", { signal: givenUp.signal });
+    givenUp.abort();
+    expect((await third.result).status).toBe("aborted");
+    // Give Claude time to queue the second and drop the third.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    model.release();
+    const one = await first.result;
+    expect(one).toMatchObject({ status: "completed", conversationTurnId: first.uuid });
+    expect(await restartSession(claude, session, context, { model: "claude-sonnet-4-6" })).toMatchObject({ status: "rejected", code: "busy" });
+    const two = await second.result;
+    expect(two).toMatchObject({ status: "completed", conversationTurnId: second.uuid });
+    expect(two.summary).not.toBe(one.summary);
+    expect(session.state).toBe("idle");
+    const { turns } = ok(await conversations.read(session.sessionId!, context));
+    expect(turns.map(({ id, prompt }) => ({ id, prompt }))).toEqual([{ id: first.uuid, prompt: "HOLD the first" }, { id: second.uuid, prompt: "WAITED" }]);
+    expect(model.requests.some((request) => request.conversation.includes("NEVERSENT"))).toBe(false);
+  }, 30_000);
+
+  it("answers a message taken into a running turn with that turn's answer", async () => {
+    const session = await start();
+    model.callTool("Bash", { command: "sleep 2", description: "Wait" });
+    const first = await session.send("run a command");
+    await model.waitFor((request) => request.conversation.includes("run a command") && !!request.body["stream"]);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const second = await session.send("JOINED");
+    const [one, two] = await Promise.all([first.result, second.result]);
+    expect(one).toMatchObject({ status: "completed", summary: expect.stringContaining("reply") });
+    expect(two).toMatchObject({ status: "completed", summary: one.summary });
+    // Claude saves the joining message as a turn, and the answer is in it.
+    const saved = ok(await conversations.read(session.sessionId!, context)).turns.at(-1);
+    expect([one.conversationTurnId, two.conversationTurnId, saved]).toMatchObject([second.uuid, second.uuid, { id: second.uuid, prompt: "JOINED" }]);
+    expect(session.state).toBe("idle");
+  }, 30_000);
+
+  it("leaves plan mode with a restart", async () => {
+    const planning = { ...context, config: { ...context.config, planMode: true } };
+    const session = await start(planning);
+    await say(session, "PLANNING");
+    const restarted = ok(await restartSession(claude, session, planning, { planMode: false }));
+    open.add(restarted.session);
+    model.callTool("Bash", { command: "echo ran > ran.txt", description: "Write" });
+    expect((await say(restarted.session, "write it")).status).toBe("completed");
+    expect(await readFile(join(box.cwd, "ran.txt"), "utf8")).toBe("ran\n");
   }, 30_000);
 
   it("stops one command left running", async () => {

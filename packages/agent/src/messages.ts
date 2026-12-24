@@ -1,4 +1,5 @@
 import type { ControlCapabilities } from "./control-plane.js";
+import type { TurnResult } from "./types.js";
 
 export type MessagePart =
   | { type: "text"; text: string }
@@ -44,6 +45,11 @@ export function checkMessage(message: string | SessionMessage, supports: Message
       : "This session does not support structured output");
   }
   return message;
+}
+
+/** The result of a send its caller gave up before it went out. The provider never sees it. */
+export function unsentTurn(): TurnResult {
+  return { summary: null, costUsd: null, status: "aborted", errorCode: "aborted", errorMessage: "Turn was aborted before it was sent" };
 }
 
 /** The text parts alone, one per line. */

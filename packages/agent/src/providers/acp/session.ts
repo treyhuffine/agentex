@@ -1,5 +1,5 @@
-import { afterChange, ControlGate, createSessionControls, nativeRefusal, stopTaskWith, UNSUPPORTED_CONTROLS, type ControlCapabilities, type LiveConfiguration, type SessionControls } from "../../control-plane.js";
-import { checkMessage, type SessionMessage } from "../../messages.js";
+import { afterChange, ControlFailure, ControlGate, createSessionControls, nativeRefusal, stopTaskWith, UNSUPPORTED_CONTROLS, type ControlCapabilities, type LiveConfiguration, type SessionControls } from "../../control-plane.js";
+import { checkMessage, unsentTurn, type SessionMessage } from "../../messages.js";
 import { record } from "../../utils/jsonl-lines.js";
 import { assertNoOutputSchema, withoutOutputSchema } from "../../utils/output-schema.js";
 import { observeExecution } from "../../telemetry/integration.js";
@@ -102,8 +102,8 @@ function readAcpResumeId(sp: Record<string, unknown> | null | undefined): string
 const ACP_HANDSHAKE_TIMEOUT_MS = 30_000;
 const ACP_CONFIGURE_TIMEOUT_MS = 10_000;
 
-/** ACP describes its settings by category. */
-const CONFIG_CATEGORIES = { modeId: "mode", model: "model", thinking: "thought_level" } as const;
+/** ACP describes its settings by category. The model comes first, since it can decide what the others offer. */
+const CONFIG_CATEGORIES = { model: "model", modeId: "mode", thinking: "thought_level" } as const;
 type AcpSetting = keyof typeof CONFIG_CATEGORIES;
 
 /** An option's choices, which an agent may put in groups. */
@@ -448,8 +448,10 @@ class AcpSession implements AgentSession {
       const available = (setup.modes as { availableModes?: unknown }).availableModes;
       if (Array.isArray(available)) this.modes = available.map(m => String(m.id));
     }
+    const modes = this.modes.length > 0 && this.connection?.setSessionMode !== undefined;
+    this.controlCapabilities.restartConfiguration = modes ? ["modeId"] : [];
     this.controlCapabilities.liveConfiguration = (Object.keys(CONFIG_CATEGORIES) as AcpSetting[])
-      .filter((setting) => this.configOption(setting) || setting === "modeId" && this.modes.length > 0 && this.connection?.setSessionMode);
+      .filter((setting) => this.configOption(setting) || setting === "modeId" && modes);
   }
 
   private configOption(setting: AcpSetting): Record<string, unknown> | undefined {
@@ -464,26 +466,32 @@ class AcpSession implements AgentSession {
       const refusal = record(error);
       throw typeof refusal?.["code"] === "number" ? nativeRefusal(String(refusal["message"] ?? "The agent refused the change")) : error;
     });
-    const applied: LiveConfiguration = { ...changes };
-    const steps: (() => Promise<void>)[] = [];
-    // Check every value before changing any of them.
-    for (const setting of Object.keys(changes) as AcpSetting[]) {
+    const settings = (Object.keys(CONFIG_CATEGORIES) as AcpSetting[]).filter((setting) => changes[setting] !== undefined);
+    const native = (setting: AcpSetting): string => {
       const chosen = String(changes[setting]);
-      const value = setting === "modeId" ? this.deps.transformers?.modeId?.(chosen) ?? chosen : chosen;
+      return setting === "modeId" ? this.deps.transformers?.modeId?.(chosen) ?? chosen : chosen;
+    };
+    const check = (setting: AcpSetting): void => {
       const option = this.configOption(setting);
-      if (!(option ? configChoices(option) : this.modes).includes(value)) {
-        return { status: "rejected", code: "invalid_input", reason: `This agent has no ${setting} "${chosen}"` };
-      }
-      steps.push(async () => {
-        if (!option) { await ask(connection.setSessionMode!({ sessionId, modeId: value })); return; }
-        // Changing one setting can change another, so the agent answers with all of them.
-        this.observeConfiguration(await ask(connection.setSessionConfigOption!({ sessionId, configId: option["id"], value })));
-        const current = this.configOption(setting)?.["currentValue"];
-        if (typeof current === "string" && current !== value) applied[setting] = current;
-      });
+      if ((option ? configChoices(option) : this.modes).includes(native(setting))) return;
+      throw new ControlFailure({ status: "rejected", code: "invalid_input", reason: `This agent has no ${setting} "${String(changes[setting])}"` });
+    };
+    const apply = async (setting: AcpSetting): Promise<void> => {
+      check(setting);
+      const option = this.configOption(setting);
+      if (!option) await ask(connection.setSessionMode!({ sessionId, modeId: native(setting) }));
+      // Changing one setting can change another, so the agent answers with all of them.
+      else this.observeConfiguration(await ask(connection.setSessionConfigOption!({ sessionId, configId: option["id"], value: native(setting) })));
+    };
+    // Refuse a bad value before changing anything. A new model may offer other choices, so those wait for it.
+    for (const setting of changes.model === undefined ? settings : ["model" as const]) check(setting);
+    for (const [index, setting] of settings.entries()) await (index === 0 ? apply(setting) : afterChange(() => apply(setting)));
+    // What the agent ended up with, which a later change can have moved.
+    const applied: LiveConfiguration = { ...changes };
+    for (const setting of settings) {
+      const current = this.configOption(setting)?.["currentValue"];
+      if (typeof current === "string" && current !== native(setting)) applied[setting] = current;
     }
-    let first = true;
-    for (const step of steps) { await (first ? step() : afterChange(step)); first = false; }
     return { status: "ok", value: { applied, mode: "live" } };
   }
 
@@ -495,6 +503,7 @@ class AcpSession implements AgentSession {
     if (this._turnActive) {
       throw new Error("ACP session is busy — a turn is already in progress (concurrentSend not supported)");
     }
+    if (options?.signal?.aborted) return { uuid: uuidv7(), result: Promise.resolve(unsentTurn()) };
 
     const uuid = uuidv7();
     this._turnActive = true;
@@ -550,13 +559,11 @@ class AcpSession implements AgentSession {
       );
     }
     if (options?.signal) {
-      if (options.signal.aborted) guards.push(Promise.resolve("aborted"));
-      else
-        guards.push(
-          new Promise((resolve) =>
-            options.signal!.addEventListener("abort", () => resolve("aborted"), { once: true }),
-          ),
-        );
+      guards.push(
+        new Promise((resolve) =>
+          options.signal!.addEventListener("abort", () => resolve("aborted"), { once: true }),
+        ),
+      );
     }
 
     const outcome = await Promise.race([promptP.then(() => "prompt" as const), ...guards]);

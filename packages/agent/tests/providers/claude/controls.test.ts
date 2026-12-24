@@ -33,6 +33,78 @@ function makeSession(ctx: SessionContext = {}) {
 }
 const done = { type: "result", subtype: "success", result: "done", stop_reason: "end_turn" };
 
+describe("Claude messages sent while a turn runs", () => {
+  // The order real Claude Code writes these in.
+  const command = (state: string, sent: { uuid: string }) => ({ type: "command_lifecycle", state, command_uuid: sent.uuid });
+  const answer = (result: string) => ({ ...done, result });
+  const settled = async (sent: { result: Promise<unknown> }) => Promise.race([sent.result.then(() => true), new Promise((resolve) => setTimeout(resolve, 20, false))]);
+
+  it("gives a message that waited its own answer, and stays busy until then", async () => {
+    const { session, feed } = makeSession();
+    const first = await session.send("first");
+    feed(command("started", first));
+    const second = await session.send("second");
+    feed(command("queued", second));
+    feed(answer("ONE"));
+    expect(await first.result).toMatchObject({ summary: "ONE", conversationTurnId: first.uuid });
+    expect(session.state).toBe("thinking");
+    expect(await session.controls.reconfigure({ model: "sonnet" })).toMatchObject({ status: "rejected", code: "busy" });
+    expect(await settled(second)).toBe(false);
+    feed(command("started", second));
+    feed(answer("TWO"));
+    expect(await second.result).toMatchObject({ summary: "TWO", conversationTurnId: second.uuid });
+    expect(session.state).toBe("idle");
+    await session.close();
+  });
+
+  it("answers a message taken into the running turn with that turn's answer", async () => {
+    const { session, feed } = makeSession();
+    const first = await session.send("first");
+    feed(command("started", first));
+    const second = await session.send("second");
+    // Claude is done with the message before the turn it joined has an answer.
+    for (const state of ["queued", "started", "completed"]) feed(command(state, second));
+    expect(await settled(second)).toBe(false);
+    feed(answer("BOTH"));
+    // Claude saves the turn under the last message it took.
+    for (const sent of [first, second]) expect(await sent.result).toMatchObject({ status: "completed", summary: "BOTH", conversationTurnId: second.uuid });
+    expect(session.state).toBe("idle");
+    await session.close();
+  });
+
+  it("cancels only the waiting message when it's given up", async () => {
+    const { session, feed, requests, reply } = makeSession();
+    const first = await session.send("first");
+    feed(command("started", first));
+    const abort = new AbortController();
+    const second = await session.send("second", { signal: abort.signal });
+    feed(command("queued", second));
+    abort.abort();
+    expect(await second.result).toMatchObject({ status: "aborted", errorCode: "aborted" });
+    reply(undefined, { cancelled: true });
+    feed(command("cancelled", second));
+    feed(answer("ONE"));
+    expect(await first.result).toMatchObject({ status: "completed", summary: "ONE" });
+    expect(requests()).toEqual([{ subtype: "cancel_async_message", message_uuid: second.uuid }]);
+    expect(session.state).toBe("idle");
+    await session.close();
+  });
+
+  it("never sends a message given up while a change was running", async () => {
+    const { session, writes, reply } = makeSession();
+    const change = session.controls.reconfigure({ model: "sonnet" });
+    const abort = new AbortController();
+    const sending = session.send("secret", { signal: abort.signal });
+    abort.abort();
+    reply();
+    await change;
+    expect(await (await sending).result).toMatchObject({ status: "aborted", errorMessage: expect.stringContaining("before it was sent") });
+    expect(writes.some((write) => write.type === "user")).toBe(false);
+    expect(session.state).toBe("idle");
+    await session.close();
+  });
+});
+
 describe("Claude live controls", () => {
   it("knows the conversation it resumed before Claude says so", async () => {
     const proc = Object.assign(new EventEmitter(), { stdin: Object.assign(new EventEmitter(), { write: () => true, end: () => {} }), stdout: Object.assign(new EventEmitter(), { setEncoding() {} }), stderr: Object.assign(new EventEmitter(), { setEncoding() {} }), kill: () => true });

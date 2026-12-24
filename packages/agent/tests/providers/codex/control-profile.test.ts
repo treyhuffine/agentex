@@ -34,7 +34,7 @@ describe("Codex control protocol profile", () => {
       settingsUpdate: false,
       conversations: { read: true, forkLatest: true, forkTurn: true, deferGoalContinuation: false },
       capabilities: {
-        revert: true, steering: true, imageSources: ["url", "base64", "file"], structuredOutput: "message",
+        revert: true, steering: true, imageSources: ["base64", "file"], structuredOutput: "message",
         backgroundProcesses: true, liveConfiguration: ["model", "effort", "serviceTier", "modeId"],
       },
     });

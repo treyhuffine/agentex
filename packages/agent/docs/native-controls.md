@@ -49,7 +49,9 @@ Every operation resolves to a `ControlResult<T>`. None of them throws.
 
 ## Saved conversations
 
-A conversation is a list of **turns**: something the person sent, and everything until they sent something else. A turn has an `id`, the `prompt`, and the provider's `messageIds`. Its `id` is what `fork()` and `revert()` take, on every provider, so nothing you build depends on whether the provider counts turns or messages. On Claude it is also the `uuid` that `send()` returned.
+A conversation is a list of **turns**: something the person sent, and everything until they sent something else. A turn has an `id`, the `prompt`, and the provider's `messageIds`. Its `id` is what `fork()` and `revert()` take, on every provider, so nothing you build depends on whether the provider counts turns or messages.
+
+On Codex, Claude and OpenCode, `(await result).conversationTurnId` is the turn a reply is in, so you can branch from it without reading the conversation first. Two messages sent while Claude was busy can end up in one turn, and then both results name it.
 
 `native` holds the provider's own records, unchanged. `complete` is `false` when some turns aren't listed. After Claude compacts a conversation, for example, only the turns since then are.
 
@@ -99,12 +101,12 @@ const { result } = await session.send({
 console.log((await result).structuredOutput);
 ```
 
-An image is a `url`, `base64` with a `mediaType`, or a `file` with an absolute path. `capabilities.imageSources` lists which ones a session takes. If it can't take one part, `send()` throws `SessionMessageError` before any of the message goes out.
+An image is `base64` with a `mediaType`, a `file` with an absolute path, or a `url`. `capabilities.imageSources` lists which ones a session takes. If it can't take one part, `send()` throws `SessionMessageError` before any of the message goes out.
 
 `capabilities.structuredOutput` says when a schema can be chosen:
 
 - `"message"`: with each `send()`, or for every turn with `config.outputSchema`
-- `"session"`: with `config.outputSchema` when the session starts. `restartSession()` changes it.
+- `"session"`: with `config.outputSchema` when the session starts. `restartSession()` changes it, and `outputSchema: null` goes back to plain answers.
 - `false`: not at all
 
 `execute()` takes `config.outputSchema` too, on Claude, Codex and Antigravity. A provider that can't hold an answer to a schema refuses it, instead of ignoring it and answering in prose.
@@ -115,16 +117,16 @@ An image is a `url`, `base64` with a `mediaType`, or a `file` with an absolute p
 await sessionControls(session).reconfigure({ model: "gpt-5.5", effort: "high" });
 ```
 
-`reconfigure()` changes `model`, `effort`, `thinking`, `modeId` or `serviceTier` without a restart, for the ones in `capabilities.liveConfiguration`. If one of them can't change, none do. `applied` is what the provider settled on, and `mode` says whether it took effect at once (`live`) or from the next turn (`next_turn`).
+`reconfigure()` changes `model`, `effort`, `thinking`, `modeId` or `serviceTier` without a restart, for the ones in `capabilities.liveConfiguration`. If one of them isn't in that list, nothing changes. A provider that takes them one at a time can still refuse a later one, and then `mayHaveApplied` is `true`. `applied` is what the provider settled on, and `mode` says whether it took effect at once (`live`) or from the next turn (`next_turn`).
 
-`restartSession()` does the rest: it closes an idle session and reopens the same conversation with other settings, without running the model.
+`restartSession()` does the rest: it closes an idle session and reopens the same conversation with other settings, without running the model. `capabilities.restartConfiguration` lists what it can change.
 
 ```ts
 const restarted = await restartSession(provider, session, context, { outputSchema });
 if (restarted.status === "ok") ({ session, context } = restarted.value);
 ```
 
-What `reconfigure()` changed carries over. Everything that can be checked is checked before closing. If reopening fails, the old session is closed and its conversation is still saved under the same id. Approvals that were waiting are gone.
+What `reconfigure()` changed carries over. A setting the provider wouldn't apply is refused, and so is a restart that would lose one: everything that can be checked is checked before closing. If reopening fails, the old session is closed and its conversation is still saved under the same id. Approvals that were waiting are gone.
 
 ## Background work
 
@@ -135,9 +137,9 @@ What `reconfigure()` changed carries over. Everything that can be checked is che
 
 | Provider | Read and fork | Revert | Steer | Images | Output schema | Change without a restart | Background work |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Codex | Yes | Yes | Yes | URL, base64, file | each message | model, effort, service tier, mode | list and end commands |
+| Codex | Yes | Yes | Yes | base64, file | each message | model, effort, service tier, mode | list and end commands |
 | Claude | Yes, with the Agent SDK | No | No | URL, base64 | session | model, effort | stop one task |
-| OpenCode 2 | Yes | Yes | No | URL, base64, file | No | model, effort, mode | stop one task |
+| OpenCode 2 | Yes | Yes | No | base64, file | No | model, effort, mode | stop one task |
 | OpenCode 1 | Yes | No | No | base64 | each message | model, effort, mode | No |
 | Pi | Yes | No | No | base64 | No | No | No |
 | Gemini, Copilot (ACP) | No | No | No | base64, if the agent says so | No | what the agent offers | No |
@@ -145,13 +147,23 @@ What `reconfigure()` changed carries over. Everything that can be checked is che
 | Cursor | No | No | No | No | No | No | No |
 | Process, OpenClaw | No sessions | | | | | | |
 
-`restartSession()` works on every provider with sessions, as long as it can resume.
+`restartSession()` reopens a conversation on every provider that can resume, and changes these:
 
-**Codex.** Agentex asks the installed binary for its own protocol once per version, and offers what is in it. Without that, chat works and these controls stay off. Reading and forking use a short-lived app-server, because a fork made inside a live session's process stays locked to it. Reverting needs a saved thread in Codex's current history format. Ending background commands is experimental in Codex.
+| Provider | Change with a restart |
+| --- | --- |
+| Codex | model, effort, service tier, mode, plan mode, output schema |
+| Claude | model, effort, service tier, plan mode, output schema |
+| OpenCode | model, effort, mode, plan mode, and on OpenCode 1 the output schema |
+| Pi | model, thinking |
+| Gemini, Copilot (ACP) | mode. Change the rest with `reconfigure()`. |
+| Antigravity | model, effort, mode, plan mode, output schema |
+| Cursor | model, mode, plan mode |
 
-**Claude.** Reading and forking need the optional package `@anthropic-ai/claude-agent-sdk` in your project. It neither starts Claude nor runs the model ([why it is used only for this](claude-sdk.md)).
+**Codex.** Agentex asks the installed binary for its own protocol once per version, and offers what is in it. Without that, chat works and these controls stay off. Reading and forking use a short-lived app-server, because a fork made inside a live session's process stays locked to it. Reverting needs a saved thread in Codex's current history format. Ending background commands is experimental in Codex. A mode Codex doesn't offer leaves the default, when a session starts and when it restarts. `reconfigure()` refuses one.
 
-**OpenCode.** Reverting and stopping a task need OpenCode 2.4.1 or later. If someone has an unfinished revert open in OpenCode itself, `revert()` answers `busy`, since replacing it could restore files.
+**Claude.** Reading and forking need the optional package `@anthropic-ai/claude-agent-sdk` in your project. It neither starts Claude nor runs the model ([why it is used only for this](claude-sdk.md)). A message sent while Claude works either joins the running turn, usually after a tool, and gets that turn's answer, or waits and gets its own. The session stays busy until both are answered.
+
+**OpenCode.** Reverting and stopping a task need OpenCode 2.4.1 or later. If someone has an unfinished revert open in OpenCode itself, `revert()` answers `busy`, since replacing it could restore files. OpenCode 2 keeps the mode with the conversation, so leaving plan mode with `planMode: false` goes to the mode OpenCode starts in.
 
 **Pi.** Pi can change the model and thinking level of a running session, but that also changes the person's default for every other Pi session, so use `restartSession()`. Its steering names no turn, so a message that just missed one would wait for the next. A fork keeps only turns the agent has answered.
 

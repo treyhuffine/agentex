@@ -2032,7 +2032,9 @@ export interface SendOptions {
    *
    * Note: a session runs a single underlying agent, so interrupting one
    * timed-out send also ends any other sends coalesced into the same turn —
-   * the natural shape for the one-send-per-turn (scheduled-run) use case.
+   * the natural shape for the one-send-per-turn (scheduled-run) use case. A
+   * Claude message still waiting behind another turn is cancelled instead, and
+   * that turn keeps going.
    */
   timeoutSec?: number;
   /**
@@ -2177,6 +2179,10 @@ export interface AgentSession {
 
 /** Result of a single turn within a session. */
 export interface TurnResult {
+  /** The saved turn this reply is in: what `fork()` and `controls.revert()` take. Not the
+   * `turnId` that pairs `turn_start` with `turn_end`. Absent where the provider doesn't
+   * say (read the conversation), and when no turn ran. */
+  conversationTurnId?: string;
   /** Native schema-constrained output, when returned by the harness. */
   structuredOutput?: unknown;
   serviceTier?: ServiceTierState;

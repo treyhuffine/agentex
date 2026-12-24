@@ -1,5 +1,5 @@
 import { createSessionControls, stopTaskWith, type SessionControls } from "../../control-plane.js";
-import { checkMessage, messageText, type SessionMessage } from "../../messages.js";
+import { checkMessage, messageText, unsentTurn, type SessionMessage } from "../../messages.js";
 import { agyControlCapabilities } from "./capabilities.js";
 import { unsupportedSessionTelemetry } from "../../telemetry/integration.js";
 import type {
@@ -137,6 +137,7 @@ class AntigravitySession implements AgentSession {
     if (this.active) {
       throw new Error("Antigravity session is busy — a turn is already in progress (concurrentSend not supported)");
     }
+    if (options?.signal?.aborted) return { uuid: uuidv7(), result: Promise.resolve(unsentTurn()) };
 
     const uuid = uuidv7();
     const turnId = uuidv7();

@@ -2,7 +2,7 @@ import { resolve as resolvePath } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterChange, applyConfiguration, beforeChange, ControlFailure, ControlGate, createSessionControls, stopTaskWith, UNSUPPORTED_CONTROLS, type ControlCapabilities, type LiveConfiguration, type SessionControls } from "../../control-plane.js";
 import { findTurn } from "../../conversations.js";
-import { checkMessage, messageText, type SessionMessage } from "../../messages.js";
+import { checkMessage, messageText, unsentTurn, type SessionMessage } from "../../messages.js";
 import { openCodeControlCapabilities } from "./capabilities.js";
 import { openCodeSessionPath, readOpenCodeConversation } from "./conversations.js";
 import { openCodeFeatures, openCodeRequest, readOpenCodeFeatures, type OpenCodeRequest } from "./controls.js";
@@ -49,6 +49,7 @@ import {
   type OcBaseInfo,
 } from "./event-parse.js";
 import {
+  defaultV2Agent,
   normalizeV2MessageToEnvelope,
   serverApiVersion,
   v2DataArray,
@@ -272,12 +273,17 @@ export class OpenCodeSession implements AgentSession {
 
     try {
       startup.throwIfAborted();
-      if (config.outputSchema && !(await reading).messageSchema) throw new Error("This OpenCode version doesn't support output schemas");
+      if (config.outputSchema && (this.isV2 || !(await reading).messageSchema)) throw new Error("This OpenCode version doesn't support output schemas");
       if (this.isV2) {
         const modelRef = await this.v2ModelRef(resumeId);
-        const agent = this.selectedAgent();
+        let agent = this.selectedAgent();
         if (resumeId) {
           this._sessionId = resumeId;
+          // OpenCode 2 keeps the mode with the conversation, so leaving plan mode means choosing another.
+          if (!agent && config.planMode === false) {
+            const saved = v2DataRecord(await this.client.json<unknown>(`/api/session/${encodeURIComponent(resumeId)}`));
+            if (saved["agent"] === "plan") agent = await defaultV2Agent(this.client);
+          }
           if (modelRef) {
             await this.client.ok(`/api/session/${encodeURIComponent(resumeId)}/model`, {
               method: "POST",
@@ -321,6 +327,7 @@ export class OpenCodeSession implements AgentSession {
       await this.startSse(this._sse.signal);
       await this.reconcilePendingInput();
       const features = await reading;
+      const messageSchema = !this.isV2 && features.messageSchema;
       startup.throwIfAborted();
       Object.assign(this.controlCapabilities, {
         ...openCodeControlCapabilities,
@@ -328,7 +335,8 @@ export class OpenCodeSession implements AgentSession {
         revertMayStopBackgroundTasks: this.isV2 && features.revert,
         stopTask: this.isV2 && features.stopTask,
         imageSources: this.isV2 ? openCodeControlCapabilities.imageSources : ["base64"],
-        structuredOutput: !this.isV2 && features.messageSchema ? "message" : false,
+        structuredOutput: messageSchema ? "message" : false,
+        restartConfiguration: openCodeControlCapabilities.restartConfiguration.filter((setting) => setting !== "outputSchema" || messageSchema),
       } satisfies ControlCapabilities);
       this.client = server.client;
     } catch (err) {
@@ -1123,6 +1131,7 @@ export class OpenCodeSession implements AgentSession {
     if (this._turnActive) {
       throw new Error("OpenCode session is busy — a turn is already in progress (concurrentSend not supported)");
     }
+    if (options?.signal?.aborted) return { uuid: uuidv7(), result: Promise.resolve(unsentTurn()) };
     const uuid = uuidv7();
     this._turnActive = true;
     this._state = "thinking";
@@ -1174,8 +1183,7 @@ export class OpenCodeSession implements AgentSession {
     const timer =
       timeoutSec && timeoutSec > 0 ? setTimeout(() => ac.abort("timeout"), timeoutSec * 1000) : null;
     const onAbort = (): void => ac.abort("aborted");
-    if (options?.signal?.aborted) onAbort();
-    else options?.signal?.addEventListener("abort", onAbort, { once: true });
+    options?.signal?.addEventListener("abort", onAbort, { once: true });
 
     const parts = this.isV2 ? [] : message.content.map(part => {
       if (part.type === "text") return part;
@@ -1191,6 +1199,7 @@ export class OpenCodeSession implements AgentSession {
     if (agent) body["agent"] = agent;
 
     let outcome: TurnResult;
+    let conversationTurnId: string | null = null;
     let terminalRaw: Record<string, unknown> = {};
     try {
       if (!this.server?.isCurrent()) {
@@ -1203,7 +1212,7 @@ export class OpenCodeSession implements AgentSession {
         };
       } else if (this.isV2) {
         this._pendingPoll = setInterval(() => void this.reconcilePendingInput(), 750);
-        const v2Result = await this.runV2Turn(message, ac.signal);
+        const v2Result = await this.runV2Turn(message, ac.signal, (id) => { conversationTurnId = id; });
         outcome = v2Result.outcome;
         terminalRaw = v2Result.terminalRaw;
       } else {
@@ -1234,6 +1243,7 @@ export class OpenCodeSession implements AgentSession {
           // A silent empty turn (upstream dropped the stream) would otherwise
           // render as a stall. Surface a visible note before the terminal result.
           if (term.incomplete && info) await this.emitIncompleteNote(info);
+          conversationTurnId = str(info?.["parentID"]);
           outcome = {
             summary,
             ...(info && "structured" in info ? { structuredOutput: info["structured"] } : {}),
@@ -1273,6 +1283,7 @@ export class OpenCodeSession implements AgentSession {
       options?.signal?.removeEventListener("abort", onAbort);
       if (this._activeController === ac) this._activeController = null;
     }
+    if (conversationTurnId) outcome = { ...outcome, conversationTurnId };
     await this.emitTerminal(outcome, terminalRaw, startedAt);
     this.finishTurn();
     return outcome;
@@ -1281,6 +1292,7 @@ export class OpenCodeSession implements AgentSession {
   private async runV2Turn(
     message: SessionMessage,
     signal: AbortSignal,
+    onSaved: (promptId: string | null) => void,
   ): Promise<{ outcome: TurnResult; terminalRaw: Record<string, unknown> }> {
     const encodedId = encodeURIComponent(this._sessionId!);
     let resolveWaiter!: (value: V2TurnOutcome) => void;
@@ -1289,11 +1301,12 @@ export class OpenCodeSession implements AgentSession {
     });
     this._v2TurnWaiter = { promise: waiterPromise, resolve: resolveWaiter, started: false };
 
-    const files = message.content.flatMap((part) => part.type !== "image" ? [] : [{
-      uri: part.source.type === "base64" ? `data:${part.source.mediaType};base64,${part.source.data}`
-        : part.source.type === "file" ? pathToFileURL(resolvePath(this.cwd, part.source.path)).href
-        : part.source.url,
-    }]);
+    const files = message.content.flatMap((part) => {
+      if (part.type !== "image") return [];
+      if (part.source.type === "url") throw new Error("Unsupported OpenCode image source");
+      return [{ uri: part.source.type === "base64" ? `data:${part.source.mediaType};base64,${part.source.data}`
+        : pathToFileURL(resolvePath(this.cwd, part.source.path)).href }];
+    });
     const promptRes = await this.client!.request(`/api/session/${encodedId}/prompt`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -1315,6 +1328,7 @@ export class OpenCodeSession implements AgentSession {
 
     const promptPayload = await promptRes.json().catch(() => null);
     const promptId = str(v2DataRecord(promptPayload)["id"]);
+    onSaved(promptId);
 
     const waitController = new AbortController();
     const onTurnAbort = (): void => waitController.abort(signal.reason);

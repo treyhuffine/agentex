@@ -137,7 +137,8 @@ describe("messages", () => {
 
 describe("restartSession", () => {
   const providerWith = (createSession: unknown, controlPlane: Partial<ControlCapabilities> = {}) =>
-    ({ capabilities: { resume: true, controlPlane: { ...UNSUPPORTED_CONTROLS, ...controlPlane } }, createSession }) as unknown as ProviderModule;
+    ({ capabilities: { resume: true, controlPlane: { ...UNSUPPORTED_CONTROLS, restartConfiguration, ...controlPlane } }, createSession }) as unknown as ProviderModule;
+  const restartConfiguration = ["model", "effort", "modeId", "planMode", "outputSchema"] as const;
 
   it("reopens the same conversation without running the model", async () => {
     const session = fakeSession();
@@ -156,7 +157,7 @@ describe("restartSession", () => {
 
   it("carries over what was changed live, and a new effort replaces a model variant", async () => {
     const session = fakeSession();
-    const controls = createSessionControls(session, { ...UNSUPPORTED_CONTROLS, resume: true, liveConfiguration: ["model"] },
+    const controls = createSessionControls(session, { ...UNSUPPORTED_CONTROLS, resume: true, liveConfiguration: ["model"], restartConfiguration },
       { reconfigure: async (changes) => ({ status: "ok", value: { applied: changes, mode: "live" } }) });
     Object.assign(session, { controls });
     await controls.reconfigure({ model: "live" });
@@ -177,14 +178,37 @@ describe("restartSession", () => {
     expect(await attempt({ state: "closed" })).toMatchObject({ status: "rejected", code: "closed" });
     expect(await attempt({ sessionId: null })).toMatchObject({ status: "rejected", code: "invalid_input" });
     expect(await attempt({ controls: controlsWith({ resume: false }) })).toMatchObject({ status: "unsupported" });
-    expect(await attempt({}, { outputSchema: {} })).toMatchObject({ status: "unsupported" });
+    expect(await attempt({}, { serviceTier: "fast" })).toMatchObject({ status: "unsupported", reason: expect.stringContaining("serviceTier") });
+    // A session's own answer wins over what its provider can do at best.
+    expect(await attempt({ controls: controlsWith({ resume: true, restartConfiguration: ["model"] }) }, { outputSchema: {} })).toMatchObject({ status: "unsupported" });
+    expect(await attempt({ controls: controlsWith({ resume: true, liveConfiguration: ["thinking"] }) }, { thinking: "high" })).toMatchObject({ status: "unsupported", reason: expect.stringContaining("reconfigure()") });
     expect(await attempt({}, { modeId: "build" }, { config: { planMode: true } })).toMatchObject({ status: "rejected", code: "invalid_input", reason: expect.stringContaining("planMode") });
     expect(createSession).not.toHaveBeenCalled();
   });
 
-  it("changes an output schema fixed at startup, and leaves plan mode when asked to", async () => {
+  it("waits for a change that's still running, and never drops one made live", async () => {
+    let finish = () => {};
+    const session = fakeSession();
+    const controls = controlsWith({ resume: true, revert: true, liveConfiguration: ["thinking"], restartConfiguration }, {
+      revert: () => new Promise((_resolve, reject) => { finish = () => reject(nativeRefusal("no")); }),
+      reconfigure: async (changes) => ({ status: "ok", value: { applied: changes, mode: "live" } }),
+    }, session);
+    Object.assign(session, { controls });
+    const provider = providerWith(vi.fn(async () => fakeSession()));
+    const reverting = controls.revert("turn");
+    expect(await restartSession(provider, session, {}, { model: "new" })).toMatchObject({ status: "rejected", code: "busy" });
+    finish();
+    await reverting;
+    await controls.reconfigure({ thinking: "high" });
+    expect(await restartSession(provider, session, {}, { model: "new" })).toMatchObject({ status: "unsupported", reason: expect.stringContaining("lose the thinking") });
+    expect(session.close).not.toHaveBeenCalled();
+  });
+
+  it("sets and clears an output schema fixed at startup, and leaves plan mode when asked to", async () => {
     const createSession = vi.fn(async (_context: SessionContext) => fakeSession());
     const provider = providerWith(createSession, { structuredOutput: "session" });
+    expect(await restartSession(provider, fakeSession(), { config: { model: "m", outputSchema: { type: "object" } } }, { outputSchema: null })).toMatchObject({ status: "ok" });
+    expect(createSession.mock.calls.pop()![0].config).toEqual({ model: "m" });
     expect(await restartSession(provider, fakeSession(), { config: { planMode: true } }, { outputSchema: { type: "object" }, modeId: "build", planMode: false })).toMatchObject({ status: "ok" });
     expect(createSession.mock.calls[0]![0].config).toEqual({ outputSchema: { type: "object" }, modeId: "build", planMode: false });
   });

@@ -97,6 +97,19 @@ export function adapterContract(adapter: AdapterContract): void {
       } finally { await session.close(); }
     });
 
+    it("never starts a turn for a message given up before it went out", async () => {
+      const events: StreamEvent[] = [];
+      const session = await adapter.open("success", { onEvent: event => { events.push(event); } });
+      try {
+        const { result } = await session.send("given up", { signal: AbortSignal.abort() });
+        expect(await within(result)).toMatchObject({ status: "aborted", errorCode: "aborted" });
+        await delay(30);
+        expect(events.filter(event => ["turn_start", "assistant", "result"].includes(event.type))).toEqual([]);
+        expect(session.state).toBe("idle");
+        expect((await within((await session.send("sent")).result)).status).toBe("completed");
+      } finally { await session.close(); }
+    });
+
     it("accepts a symlink working directory", async () => {
       const root = await mkdtemp(join(tmpdir(), "agentex-contract-"));
       let session: AgentSession | undefined;

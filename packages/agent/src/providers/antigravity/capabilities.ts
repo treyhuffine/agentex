@@ -4,6 +4,7 @@ export const agyControlCapabilities: ControlCapabilities = {
   ...UNSUPPORTED_CONTROLS,
   resume: true,
   structuredOutput: "session",
+  restartConfiguration: ["model", "effort", "modeId", "planMode", "outputSchema"],
   terminalStatus: "native",
   approvalsSurviveRestart: false,
 };

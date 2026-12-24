@@ -36,9 +36,11 @@ describe.skipIf(!installed("codex"))("real Codex controls", () => {
 
   it("reads and forks a conversation that is still open", async () => {
     const session = await start();
-    for (const prompt of ["ALPHA", "BRAVO", "CHARLIE"]) expect((await say(session, prompt)).status).toBe("completed");
+    const answers = [];
+    for (const prompt of ["ALPHA", "BRAVO", "CHARLIE"]) answers.push(await say(session, prompt));
     const id = session.sessionId!;
     const { turns, complete } = ok(await conversations.read(id, context));
+    expect(answers.map(({ status, conversationTurnId }) => ({ status, id: conversationTurnId }))).toEqual(turns.map(({ id }) => ({ status: "completed", id })));
     expect({ prompts: turns.map((turn) => turn.prompt), complete }).toEqual({ prompts: ["ALPHA", "BRAVO", "CHARLIE"], complete: true });
     expect(turns.every((turn) => turn.messageIds.length >= 2)).toBe(true);
 
@@ -127,6 +129,18 @@ describe.skipIf(!installed("codex"))("real Codex controls", () => {
     await say(session, "STARTMODE");
     expect((await model.waitFor((request) => request.conversation.includes("STARTMODE"))).conversation).toMatch(/collaboration_mode>.*Plan/s);
   }, 30_000);
+
+  it("reopens in a mode with a new model, and goes back to plain answers", async () => {
+    const planning = { ...context, config: { ...context.config, modeId: "plan", model: "gpt-5.4", outputSchema: ANSWER_SCHEMA } };
+    const session = await start(planning);
+    expect((await say(session, "REOPEN one")).structuredOutput).toEqual({ answer: "yes" });
+    const restarted = ok(await restartSession(codex, session, planning, { model: "gpt-5.5", outputSchema: null }));
+    open.add(restarted.session);
+    expect(await say(restarted.session, "REOPEN two")).not.toHaveProperty("structuredOutput");
+    const request = await model.waitFor((sent) => sent.conversation.includes("REOPEN two"));
+    expect(request.body["model"]).toBe("gpt-5.5");
+    expect(request.conversation).toMatch(/collaboration_mode>.*Plan/s);
+  }, 60_000);
 
   it("sends images and an output schema with one message", async () => {
     const session = await start();

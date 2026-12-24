@@ -4,8 +4,10 @@ import type { ConversationCapabilities } from "../../conversations.js";
 /** Static upper bound. A session checks its selected binary's own protocol schema. */
 export const codexControlCapabilities: ControlCapabilities = {
   ...UNSUPPORTED_CONTROLS, resume: true, revert: true, steering: true,
-  imageSources: ["url", "base64", "file"], structuredOutput: "message",
-  liveConfiguration: ["model", "effort", "serviceTier", "modeId"], backgroundProcesses: true,
+  // Codex refuses an image by web address, and the whole turn with it.
+  imageSources: ["base64", "file"], structuredOutput: "message",
+  liveConfiguration: ["model", "effort", "serviceTier", "modeId"],
+  restartConfiguration: ["model", "effort", "serviceTier", "modeId", "planMode", "outputSchema"], backgroundProcesses: true,
   terminalStatus: "native", approvalsSurviveRestart: false, steeringInterruptsTools: "provider-defined",
 };
 

@@ -55,8 +55,8 @@ export async function afterChange<T>(run: () => Promise<T>): Promise<T> {
 
 export interface BackgroundProcess { id: string; command?: string; cwd?: string; native: unknown }
 export type LiveConfiguration = Pick<ProviderConfig, "model" | "effort" | "thinking" | "modeId" | "serviceTier">;
-/** A restart can also change what a provider fixes at startup. */
-export type RestartConfiguration = LiveConfiguration & Pick<ProviderConfig, "outputSchema" | "planMode">;
+/** A restart can also change what a provider fixes at startup. `outputSchema: null` goes back to plain answers. */
+export type RestartConfiguration = LiveConfiguration & Pick<ProviderConfig, "planMode"> & { outputSchema?: ProviderConfig["outputSchema"] | null };
 
 export interface ControlCapabilities {
   /** The conversation can be reopened by session id, which restartSession() needs. */
@@ -73,6 +73,8 @@ export interface ControlCapabilities {
   structuredOutput: false | "session" | "message";
   /** What `reconfigure()` changes without a restart. */
   liveConfiguration: readonly (keyof LiveConfiguration)[];
+  /** What `restartSession()` changes: only settings the provider really applies when it reopens a conversation. */
+  restartConfiguration: readonly (keyof RestartConfiguration)[];
   backgroundProcesses: boolean;
   /** `stopTask()` can stop one `background_task`. */
   stopTask: boolean;
@@ -106,7 +108,7 @@ export interface SessionControls {
 
 export const UNSUPPORTED_CONTROLS: ControlCapabilities = Object.freeze({
   resume: false, revert: false, revertMayStopBackgroundTasks: false, steering: false, imageSources: [], structuredOutput: false as const,
-  liveConfiguration: [], backgroundProcesses: false, stopTask: false, terminalStatus: "unavailable" as const,
+  liveConfiguration: [], restartConfiguration: [], backgroundProcesses: false, stopTask: false, terminalStatus: "unavailable" as const,
   approvalsSurviveRestart: "unknown" as const, steeringInterruptsTools: "unsupported" as const,
 });
 
@@ -141,10 +143,15 @@ const definedOnly = <T extends object>(value: T): T =>
 /** Apply changes to a config. A newly chosen effort replaces a model variant,
  *  which would otherwise win over it. */
 export function applyConfiguration(config: ProviderConfig | undefined, changes: RestartConfiguration): ProviderConfig {
-  const next: ProviderConfig = { ...config, ...definedOnly(changes) };
+  const { outputSchema, ...rest } = definedOnly(changes);
+  const next: ProviderConfig = { ...config, ...rest, ...(outputSchema ? { outputSchema } : {}) };
+  if (outputSchema === null) delete next.outputSchema;
   if (changes.effort !== undefined) delete next.modelVariant;
   return next;
 }
+
+/** Each session's gate, so a restart can tell that a change is still running. */
+const gates = new WeakMap<SessionControls, ControlGate>();
 
 /** Install the control surface. Adapters supply only the hooks their provider really has. */
 export function createSessionControls(session: AgentSession, capabilities: ControlCapabilities, hooks: ControlHooks = {}): SessionControls {
@@ -162,7 +169,7 @@ export function createSessionControls(session: AgentSession, capabilities: Contr
       if (gate.busy) return { status: "rejected", code: "busy", reason: "Another control operation is in progress" };
       return gate.run(fn);
     }), unsupported);
-  return {
+  const controls: SessionControls = {
     get capabilities() { return capabilities; },
     get activeTurnId() { return hooks.activeTurnId?.() ?? null; },
     get configuration() { return configuration; },
@@ -189,6 +196,8 @@ export function createSessionControls(session: AgentSession, capabilities: Contr
     terminateBackgroundProcess: (id) => run(true, capabilities.backgroundProcesses && hooks.terminateBackgroundProcess && (() => hooks.terminateBackgroundProcess!(id)), "This provider can't end a background process"),
     stopTask: (id) => run(true, capabilities.stopTask && hooks.stopTask && (() => hooks.stopTask!(id)), "This provider can't stop one background task"),
   };
+  gates.set(controls, gate);
+  return controls;
 }
 
 /** `session.stopTask()`, the yes-or-no form of `controls.stopTask()`. */
@@ -219,10 +228,21 @@ export interface RestartedSession {
  */
 export async function restartSession(provider: ProviderModule, session: AgentSession, context: SessionContext, changes: RestartConfiguration): Promise<ControlResult<RestartedSession>> {
   const sessionId = session.sessionId;
+  const { resume, restartConfiguration, liveConfiguration } = session.controls?.capabilities
+    ?? { ...(provider.capabilities.controlPlane ?? UNSUPPORTED_CONTROLS), resume: provider.capabilities.resume };
   if (session.state !== "idle") return { status: "rejected", code: session.state === "closed" ? "closed" : "busy", reason: "Restarting needs an idle session" };
-  if (!provider.createSession || !(session.controls?.capabilities.resume ?? provider.capabilities.resume)) return unsupportedControl("This provider can't reopen a conversation");
+  if (session.controls && gates.get(session.controls)?.busy) return { status: "rejected", code: "busy", reason: "Another control operation is in progress" };
+  if (!provider.createSession || !resume) return unsupportedControl("This provider can't reopen a conversation");
+  const cannot = (settings: RestartConfiguration) => (Object.keys(definedOnly(settings)) as (keyof RestartConfiguration)[]).filter((key) => !restartConfiguration.includes(key));
+  const fixed = cannot(changes);
+  if (fixed.length > 0) {
+    return unsupportedControl(fixed.every((key) => (liveConfiguration as readonly string[]).includes(key))
+      ? `Change ${fixed.join(", ")} with reconfigure(), which needs no restart`
+      : `Restarting this session can't change ${fixed.join(", ")}`);
+  }
+  const lost = cannot(session.controls?.configuration ?? {});
+  if (lost.length > 0) return unsupportedControl(`Restarting would lose the ${lost.join(", ")} chosen with reconfigure()`);
   if (!sessionId) return { status: "rejected", code: "invalid_input", reason: "The conversation has no id until its first turn. Start a new session instead" };
-  if (changes.outputSchema !== undefined && !provider.capabilities.controlPlane?.structuredOutput) return unsupportedControl("This provider does not support structured output");
   const config = applyConfiguration(applyConfiguration(context.config, session.controls?.configuration ?? {}), changes);
   // Plan mode wins over a mode, and on some providers it also makes the session read-only. Neither
   // ignoring the mode nor quietly lifting that is right, so the caller decides.

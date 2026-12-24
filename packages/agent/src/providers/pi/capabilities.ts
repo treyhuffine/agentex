@@ -13,6 +13,7 @@ export const piControlCapabilities: ControlCapabilities = {
   ...UNSUPPORTED_CONTROLS,
   resume: true,
   imageSources: ["base64"],
+  restartConfiguration: ["model", "thinking"],
   // Pi says when a turn ends, not how.
   terminalStatus: "inferred",
   approvalsSurviveRestart: false,

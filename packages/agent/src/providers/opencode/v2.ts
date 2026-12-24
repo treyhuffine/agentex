@@ -203,6 +203,16 @@ export async function fetchV2Agents(
   return items;
 }
 
+/**
+ * The mode OpenCode uses when none is chosen, leaving plan mode out. OpenCode
+ * lists the person's own default first.
+ */
+export async function defaultV2Agent(client: { json<T>(path: string): Promise<T> }): Promise<string | undefined> {
+  const agents = (await fetchV2Agents(client)).map(rec);
+  const usable = agents.find((agent) => agent["mode"] !== "subagent" && agent["hidden"] !== true && agent["id"] !== "plan");
+  return typeof usable?.["id"] === "string" ? usable["id"] : undefined;
+}
+
 function v2IntegrationsSignature(items: unknown[]): string {
   return items
     .map((raw) => {

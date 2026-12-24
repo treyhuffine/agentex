@@ -1,6 +1,6 @@
 import { normalizeTitle, throwIfTitleAborted, type NativeTitleOptions } from "../../titles.js";
 import { ControlFailure, ControlGate, createSessionControls, nativeRefusal, stopTaskWith, type SessionControls, type ControlCapabilities } from "../../control-plane.js";
-import { checkMessage, type SessionMessage } from "../../messages.js";
+import { checkMessage, unsentTurn, type SessionMessage } from "../../messages.js";
 import { claudeControlCapabilities } from "./capabilities.js";
 import { readClaudeTitle } from "./titles.js";
 import { TelemetryStore } from "../../telemetry/store.js";
@@ -647,6 +647,16 @@ export class ClaudeSessionImpl implements AgentSession {
     });
   }
 
+  /**
+   * Go idle, unless there is more to come. The CLI can start the next turn in
+   * the same chunk as a result, and a message it has queued gets a turn next.
+   * Saying idle in between reports the session as finished when it isn't.
+   */
+  private settleState(): void {
+    if (this._state === "closed" || this._openTurn || this._settlingBatches.size > 0) return;
+    this._state = this._seenCommandLifecycle && this._outstandingCommands.size > 0 ? "thinking" : "idle";
+  }
+
   /** Attach a coalesced host message to the turn already running. */
   private joinTurn(commandUuid: string): void {
     this._openTurn?.commandUuids.add(commandUuid);
@@ -829,6 +839,7 @@ export class ClaudeSessionImpl implements AgentSession {
     });
     if (this._state === "closed") throw new Error("Session is closed");
     if (this._draining) throw new Error("Session is draining — no new sends accepted");
+    if (options?.signal?.aborted) return { uuid: randomUUID(), result: Promise.resolve(unsentTurn()) };
 
     // No guard on _state — Claude's CLI accepts user messages mid-turn and
     // queues them internally (drain via `cancel_async_message` if needed).
@@ -885,13 +896,6 @@ export class ClaudeSessionImpl implements AgentSession {
     const hasTimeout = typeof timeoutSec === "number" && timeoutSec > 0;
     if (!hasTimeout && !signal) return;
 
-    if (signal?.aborted) {
-      // Already aborted before the write — settle on the next tick so the
-      // caller still receives its SendHandle first.
-      queueMicrotask(() => this.settleEarly(entry, "aborted"));
-      return;
-    }
-
     let timer: ReturnType<typeof setTimeout> | undefined;
     const onAbort = () => this.settleEarly(entry, "aborted");
     if (hasTimeout) {
@@ -919,9 +923,16 @@ export class ClaudeSessionImpl implements AgentSession {
     const idx = this._pendingResults.indexOf(entry);
     if (idx >= 0) this._pendingResults.splice(idx, 1);
 
-    // Best-effort interrupt of the active turn. With concurrent sends this ends
-    // the single shared turn for all of them — see SendOptions JSDoc.
-    void this.interrupt();
+    const uuid = entry.commandUuid;
+    if (this._seenCommandLifecycle && this._openTurn && this._outstandingCommands.has(uuid)) {
+      // Still waiting behind another send's turn, which keeps going. Only stop
+      // that turn if Claude took this message into it before it could be cancelled.
+      void this.cancel(uuid).then(() => { if (this._openTurn?.commandUuids.has(uuid)) return this.interrupt(); });
+    } else {
+      // Best-effort interrupt of the active turn. With concurrent sends this ends
+      // the single shared turn for all of them — see SendOptions JSDoc.
+      void this.interrupt();
+    }
 
     entry.resolve({
       summary: null,
@@ -1176,7 +1187,7 @@ export class ClaudeSessionImpl implements AgentSession {
       this.handleStreamMessage(msg);
       // Announced after the result event, so the payload precedes the close.
       this.emitTurnEnd(closingTurn, "result");
-      void this.handleResult(msg, batch);
+      void this.handleResult(msg, batch, closingTurn);
       return;
     }
 
@@ -1500,7 +1511,11 @@ export class ClaudeSessionImpl implements AgentSession {
   private async handleResult(
     msg: Record<string, unknown>,
     batch: PendingResult[] = [],
+    turn: { commandUuids: Set<string> } | null = null,
   ): Promise<void> {
+    // The message taken up last is the one this answers. Claude saves messages
+    // that waited together as one, under the last one's id.
+    const conversationTurnId = [...turn?.commandUuids ?? []].at(-1);
     const summary = typeof msg["result"] === "string" ? msg["result"] : null;
     const isError = msg["is_error"] === true;
     const costUsd = typeof msg["total_cost_usd"] === "number" ? msg["total_cost_usd"] : null;
@@ -1567,6 +1582,7 @@ export class ClaudeSessionImpl implements AgentSession {
     })();
 
     const result: TurnResult = {
+      ...(conversationTurnId ? { conversationTurnId } : {}),
       ...(this.serviceTier ? { serviceTier: this.serviceTier } : {}),
       summary,
       usage,
@@ -1590,18 +1606,14 @@ export class ClaudeSessionImpl implements AgentSession {
     // session whose stdin is dead.
     if (this._state === "closed") return;
 
-    // Only fall back to idle if no new turn opened while the chain drained.
-    // The CLI can start the next turn in the same chunk as this result, and
-    // asserting idle over a turn that is already running is the exact false
-    // "finished" this release exists to remove.
-    if (!this._openTurn) this._state = "idle";
-
     // Settle the batch this turn owns — and only that batch. It was captured
     // synchronously when the result line was read, so a turn that opened while
     // this handler was suspended cannot have its sends resolved here. That
     // sharing is what made two back-to-back results resolve both sends with
     // the first result.
     this._settlingBatches.delete(batch);
+    // Before the sends resolve, so their callers read the settled state.
+    this.settleState();
     for (const p of batch) {
       // Skip sends already settled early by timeout / abort.
       if (p.settled) continue;
@@ -1657,18 +1669,20 @@ export class ClaudeSessionImpl implements AgentSession {
       const commandUuid = str(msg, "command_uuid");
       const state = str(msg, "state");
       if (commandUuid && TERMINAL_COMMAND_STATES.has(state)) {
-        this._outstandingCommands.delete(commandUuid);
-        // The CLI is done with this message. Anything still waiting on it will
-        // never be settled by a `result` — a cancelled or refused message
-        // produces none, and a `completed` one whose turn we could not attribute
-        // would otherwise wait forever.
-        this.settleCommand(commandUuid, state);
-        if (state !== "completed" && this._openTurn?.commandUuids.has(commandUuid)) {
+        const unclaimed = this._outstandingCommands.delete(commandUuid);
+        const inOpenTurn = this._openTurn?.commandUuids.has(commandUuid) ?? false;
+        // A message folded into a running turn is `completed` before that turn's
+        // `result`, which is its answer. Otherwise the CLI is done with this
+        // message, and anything still waiting on it will never be settled by a
+        // `result` — a cancelled or refused message produces none, and a
+        // `completed` one whose turn we could not attribute would wait forever.
+        if (state !== "completed" || !inOpenTurn) this.settleCommand(commandUuid, state);
+        if (state !== "completed" && inOpenTurn) {
           // Nothing else will close this turn: these states never produce a
           // `result`. (A closed session returned above, so state is live.)
           this.closeTurn(state as "cancelled" | "discarded" | "refused");
-          this._state = "idle";
-        }
+          this.settleState();
+        } else if (unclaimed) this.settleState();
       }
     }
 
@@ -1683,10 +1697,10 @@ export class ClaudeSessionImpl implements AgentSession {
     // events, so a host sees turn_start → … → result → turn_end in order.
     const namedUuid = type === "command_lifecycle" ? str(msg, "command_uuid") : "";
     if (this._openTurn) {
-      // The CLI coalesces: a host message dequeued while a turn is running
-      // joins it rather than starting its own. Modelling one command per turn
-      // left every coalesced message permanently unsettled.
-      if (namedUuid && this._outstandingCommands.has(namedUuid)) this.joinTurn(namedUuid);
+      // The CLI coalesces: a host message it takes up while a turn is running
+      // joins it rather than starting its own. Only `started` says so. A
+      // message still `queued` may get a turn, and an answer, of its own.
+      if (str(msg, "state") === "started" && this._outstandingCommands.has(namedUuid)) this.joinTurn(namedUuid);
     } else if (this.opensTurn(msg, type)) {
       // Exact attribution: the CLI stamps every `command_lifecycle` for a host
       // message with the uuid `send()` minted, so a `started` naming one we are

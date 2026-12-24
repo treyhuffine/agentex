@@ -578,7 +578,7 @@ await followUp.result;
 await session.close();
 ```
 
-`session.send()` returns a `SendHandle` with a synchronously-available `uuid` and a `result: Promise<TurnResult>`. `TurnResult` carries `summary`, `structuredOutput`, `usage`, `costUsd`, and a `status` of `completed | failed | max_turns | max_budget | aborted | timeout`. Handle elicitations (MCP forms), hook callbacks, and interrupts through the corresponding `SessionContext` callbacks.
+`session.send()` returns a `SendHandle` with a synchronously-available `uuid` and a `result: Promise<TurnResult>`. `TurnResult` carries `summary`, `structuredOutput`, `usage`, `costUsd`, `conversationTurnId` (the saved turn to branch from or revert, on Codex, Claude and OpenCode), and a `status` of `completed | failed | max_turns | max_budget | aborted | timeout`. Handle elicitations (MCP forms), hook callbacks, and interrupts through the corresponding `SessionContext` callbacks.
 
 ### Bounding a turn (timeout / abort)
 
@@ -597,7 +597,7 @@ const handle = await session.send("Long task…", { signal: ac.signal });
 ac.abort();                       // → result resolves with status "aborted"
 ```
 
-`SendOptions.timeoutSec` overrides `ProviderConfig.timeoutSec`, which acts as the session-level default when no per-call value is given. The per-send `signal` is distinct from `SessionContext.signal`: the per-send one ends just that turn, the session-level one closes the whole session. Because a session runs a single underlying agent, a timeout/abort interrupts the active turn — so any concurrent sends coalesced into the same turn end with it.
+`SendOptions.timeoutSec` overrides `ProviderConfig.timeoutSec`, which acts as the session-level default when no per-call value is given. The per-send `signal` is distinct from `SessionContext.signal`: the per-send one ends just that turn, the session-level one closes the whole session. Because a session runs a single underlying agent, a timeout/abort interrupts the active turn — so any concurrent sends coalesced into the same turn end with it. A Claude message still waiting behind another turn is cancelled on its own, and that turn keeps going. A send whose signal is already aborted never reaches the agent.
 
 ### Concurrent send ("type while the agent is working")
 
@@ -610,9 +610,9 @@ const { uuid, result } = await session.send("Run the test suite and fix any fail
 // User decides they want a tweak — no need to wait for the turn to finish.
 await session.send("While you're at it, also add a CHANGELOG entry.");
 
-// Both messages get processed in the same turn (Claude mid-turn drain) or
-// adjacent turns (Codex). Both `result` Promises resolve when the turn ends —
-// they may resolve to the *same* TurnResult if the CLI coalesces them.
+// The second message either joins the running turn (Claude takes it in after a
+// tool), and both `result` Promises resolve to that turn's TurnResult, or it
+// waits for a turn of its own and gets its own answer.
 await result;
 ```
 

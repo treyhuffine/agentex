@@ -44,7 +44,9 @@ async function harness(handlers: Record<string, Handler> = {}, { profile = every
   const sent = (method: string) => writes.filter((write) => write.method === method).map((write) => write.params);
   /** Close with a turn open, and let the turn settle. */
   const end = async (...turns: { result: Promise<unknown> }[]) => { await session.close(); await Promise.all(turns.map((turn) => turn.result.catch(() => {}))); };
-  return { session, writes, sent, proc, end, feed(method: string, params: Params) { stdout.emit("data", `${JSON.stringify({ method, params })}\n`); } };
+  /** Answer a request whose handler left it waiting. */
+  const answer = (method: string, result: Params) => { stdout.emit("data", `${JSON.stringify({ id: writes.find((write) => write.method === method)!.id, result })}\n`); };
+  return { session, writes, sent, proc, end, answer, feed(method: string, params: Params) { stdout.emit("data", `${JSON.stringify({ method, params })}\n`); } };
 }
 const started: Handler = () => ({ turn: { id: "native-turn" } });
 /** A saved thread whose turns come from `turns`, one read at a time. */
@@ -126,17 +128,19 @@ describe("Codex live controls", () => {
     const h = await harness({ "turn/start": started });
     const message = { content: [
       { type: "text" as const, text: "inspect" }, { type: "image" as const, source: { type: "base64" as const, mediaType: "image/png", data: "AA==" } },
-      { type: "text" as const, text: "then" }, { type: "image" as const, source: { type: "file" as const, path: "/tmp/photo.png" } }, { type: "image" as const, source: { type: "url" as const, url: "https://example.invalid/a.png" } },
+      { type: "text" as const, text: "then" }, { type: "image" as const, source: { type: "file" as const, path: "/tmp/photo.png" } },
     ], outputSchema: { type: "object" } };
     const turn = await h.session.send(message);
     expect(codexMessageInput(message)).toEqual([
       { type: "text", text: "inspect", text_elements: [] }, { type: "image", url: "data:image/png;base64,AA==" }, { type: "text", text: "then", text_elements: [] },
-      { type: "localImage", path: "/tmp/photo.png" }, { type: "image", url: "https://example.invalid/a.png" },
+      { type: "localImage", path: "/tmp/photo.png" },
     ]);
+    // Codex refuses a web address, which would fail the whole turn.
+    await expect(h.session.send({ content: [{ type: "image", source: { type: "url", url: "https://example.invalid/a.png" } }] })).rejects.toMatchObject({ code: "unsupported_message" });
     expect(h.sent("turn/start")[0]).toMatchObject({ input: codexMessageInput(message), outputSchema: { type: "object" } });
     h.feed("item/completed", { threadId: "root-thread", turnId: "native-turn", item: { type: "agentMessage", id: "a", text: '{"ok":true}' } });
     h.feed("turn/completed", { threadId: "root-thread", turn: { id: "native-turn", status: "completed" } });
-    expect(await turn.result).toMatchObject({ status: "completed", structuredOutput: { ok: true } });
+    expect(await turn.result).toMatchObject({ status: "completed", structuredOutput: { ok: true }, conversationTurnId: "native-turn" });
     await h.end();
   });
 
@@ -180,6 +184,38 @@ describe("Codex live controls", () => {
     const turn = await h.session.send("plan");
     expect(h.sent("turn/start")[0]).toMatchObject({ collaborationMode: { mode: "plan", settings: { model: "new-model", reasoning_effort: "high", developer_instructions: null } } });
     await h.end(turn);
+  });
+
+  it("reopens a conversation in a mode with the model the caller chose, not the saved one", async () => {
+    const h = await harness({
+      "thread/resume": () => ({ thread: { id: "root-thread" }, model: "saved-model" }),
+      "collaborationMode/list": () => ({ data: [{ name: "Plan", mode: "plan", model: "catalog-model" }] }), "turn/start": started,
+    }, { context: { sessionParams: { sessionId: "root-thread" }, config: { modeId: "plan" } } });
+    const turn = await h.session.send("plan");
+    expect(h.sent("turn/start")[0]).toMatchObject({ collaborationMode: { mode: "plan", settings: { model: "gpt-test" } } });
+    await h.end(turn);
+  });
+
+  it("says what a restart can change, from what this version takes", async () => {
+    const all = await harness();
+    expect(all.session.controls.capabilities.restartConfiguration).toEqual(["model", "effort", "serviceTier", "planMode", "modeId", "outputSchema"]);
+    const unknown = await harness({}, { profile: null });
+    expect(unknown.session.controls.capabilities.restartConfiguration).toEqual(["model", "effort", "serviceTier", "planMode"]);
+    await Promise.all([all.end(), unknown.end()]);
+  });
+
+  it("never sends a message given up while a change was running", async () => {
+    const h = await harness({ "thread/settings/update": () => undefined, "turn/start": started }, { profile: { ...everything, settingsUpdate: true } });
+    const change = h.session.controls.reconfigure({ model: "next-model" });
+    await vi.waitFor(() => expect(h.sent("thread/settings/update")).toHaveLength(1));
+    const abort = new AbortController();
+    const sending = h.session.send("secret", { signal: abort.signal });
+    abort.abort();
+    h.answer("thread/settings/update", {});
+    await change;
+    expect(await (await sending).result).toMatchObject({ status: "aborted", errorMessage: expect.stringContaining("before it was sent") });
+    expect(h.sent("turn/start")).toEqual([]);
+    await h.end();
   });
 
   it("lists every page of processes and ends one by its id", async () => {

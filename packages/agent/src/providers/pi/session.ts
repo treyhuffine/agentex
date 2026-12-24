@@ -1,5 +1,5 @@
 import { createSessionControls, stopTaskWith, type SessionControls } from "../../control-plane.js";
-import { checkMessage, messageText, type SessionMessage } from "../../messages.js";
+import { checkMessage, messageText, unsentTurn, type SessionMessage } from "../../messages.js";
 import { assertNoOutputSchema } from "../../utils/output-schema.js";
 import { piControlCapabilities } from "./capabilities.js";
 import { unsupportedSessionTelemetry } from "../../telemetry/integration.js";
@@ -291,6 +291,7 @@ export class PiSession implements AgentSession {
       throw new Error("Pi session is busy — a turn is already in progress (concurrentSend not supported)");
     }
     if (!this.proc?.stdin) throw new Error("Pi session is not connected");
+    if (options?.signal?.aborted) return { uuid: uuidv7(), result: Promise.resolve(unsentTurn()) };
 
     const uuid = uuidv7();
     this._turnActive = true;
@@ -310,10 +311,7 @@ export class PiSession implements AgentSession {
       if (timeoutSec && timeoutSec > 0) {
         timer = setTimeout(() => this.onTurnInterrupt("timeout"), timeoutSec * 1000);
       }
-      if (options?.signal) {
-        if (options.signal.aborted) this.onTurnInterrupt("aborted");
-        else options.signal.addEventListener("abort", onAbort, { once: true });
-      }
+      options?.signal?.addEventListener("abort", onAbort, { once: true });
     });
     this._inFlight = result;
 

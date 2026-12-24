@@ -87,7 +87,7 @@ export async function probeCodexControls(binary: ResolvedBinary, cwd: string, en
       capabilities: { ...unavailable.capabilities,
         revert: reads && has("thread/revert") && revert.includes("beforeTurnId"),
         steering: steers,
-        imageSources: has("turn/start") && input.includes('"image"') && input.includes('"localImage"') ? ["url", "base64", "file"] : [],
+        imageSources: has("turn/start") && input.includes('"image"') && input.includes('"localImage"') ? ["base64", "file"] : [],
         structuredOutput: has("turn/start") && start.includes("outputSchema") ? "message" : false,
         liveConfiguration: has("turn/start") ? [...(start.includes("model") ? ["model" as const] : []), ...(start.includes("effort") ? ["effort" as const] : []), ...(start.includes("serviceTier") && has("config/read") && has("model/list") ? ["serviceTier" as const] : []), ...(start.includes("collaborationMode") && has("collaborationMode/list") ? ["modeId" as const] : [])] : [],
         backgroundProcesses: has("thread/backgroundTerminals/list") && has("thread/backgroundTerminals/terminate") && list.includes("threadId") && terminate.includes("processId"),

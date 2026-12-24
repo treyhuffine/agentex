@@ -55,7 +55,7 @@ import { prepareCodexMcp, splitCodexExtraArgs } from "./mcp.js";
 import { cleanupCodexSkills, prepareCodexSkills, type CodexSkills } from "./skills.js";
 import { beforeChange, ControlFailure, ControlGate, createSessionControls, UNSUPPORTED_CONTROLS, unsupportedControl, type BackgroundProcess, type ControlCapabilities, type SessionControls, type LiveConfiguration } from "../../control-plane.js";
 import { findTurn } from "../../conversations.js";
-import { checkMessage, type SessionMessage } from "../../messages.js";
+import { checkMessage, unsentTurn, type SessionMessage } from "../../messages.js";
 import { codexControlProfile, codexMessageInput, codexRefusal, codexVersion, type CodexControlProfile } from "./controls.js";
 import { readCodexConversation } from "./conversations.js";
 
@@ -251,6 +251,7 @@ function withStructuredOutput(result: TurnResult): TurnResult {
  * accumulators reset immediately and belong to the next turn from that moment.
  */
 interface TurnOutcome {
+  turnId: string | null;
   serviceTier?: import("../../types.js").ServiceTierState;
   summary: string | null;
   isError: boolean;
@@ -1060,6 +1061,11 @@ export class CodexSessionImpl implements AgentSession {
     return items;
   }
 
+  /** What the next turn asks for. A resumed thread opens on its old model, so the caller's choice comes first. */
+  private get currentModel(): string | null {
+    return this._liveConfiguration.model ?? this.model ?? this._selectedModel;
+  }
+
   /**
    * A collaboration mode for `turn/start`, or null when Codex doesn't offer it.
    * Null `developer_instructions` selects Codex's own instructions for the mode.
@@ -1070,7 +1076,7 @@ export class CodexSessionImpl implements AgentSession {
     const selected = resolveCollaborationModeParam(parseCollaborationModes(response), modeId);
     if (!selected) return null;
     const settings: Record<string, unknown> = { reasoning_effort: null, developer_instructions: null, ...selected.settings };
-    const model = changes.model ?? this._liveConfiguration.model ?? this._selectedModel ?? this.model ?? settings["model"];
+    const model = changes.model ?? this.currentModel ?? settings["model"];
     const effort = changes.effort ?? this._liveConfiguration.effort ?? this.ctx.config?.effort;
     if (!model) return null;
     return { mode: selected.mode, settings: { ...settings, model, ...(effort ? { reasoning_effort: effort } : {}) } };
@@ -1104,7 +1110,6 @@ export class CodexSessionImpl implements AgentSession {
     // turn/start repeats them, which is how a Codex without thread/settings/update gets them.
     this._liveConfiguration = { ...this._liveConfiguration, ...changes };
     this._liveCollaborationMode = mode;
-    if (changes.model !== undefined) this._selectedModel = changes.model;
     if (changes.serviceTier !== undefined) this.speed = new ServiceTierObserver(changes.serviceTier);
     return { status: "ok", value: { applied: { ...changes }, mode: "next_turn" } };
   }
@@ -1118,7 +1123,7 @@ export class CodexSessionImpl implements AgentSession {
     const config = asObj(await this.controlRpc("config/read", { includeLayers: false }, 10_000, signal), "config");
     if (asObj(config, "features")[feature] === false) throw new ControlFailure({ status: "unsupported", reason: `Codex ${feature} is turned off` });
     const models = await this.controlPages("model/list", { includeHidden: true }, signal);
-    try { assertCodexModelTier(tier, model ?? this._selectedModel ?? this.model ?? "", models); }
+    try { assertCodexModelTier(tier, model ?? this.currentModel ?? "", models); }
     catch (error) { throw new ControlFailure({ status: "rejected", code: "invalid_input", reason: error instanceof Error ? error.message : String(error) }); }
   }
 
@@ -1195,6 +1200,10 @@ export class CodexSessionImpl implements AgentSession {
       Object.assign(this._controlCapabilities, capabilities, { resume: !this.ephemeral });
       this._nativeSettingsUpdate = settingsUpdate;
     }
+    // Every supported version takes these when a thread reopens.
+    this._controlCapabilities.restartConfiguration = ["model", "effort", "serviceTier", "planMode",
+      ...(this._controlCapabilities.liveConfiguration.includes("modeId") ? ["modeId" as const] : []),
+      ...(this._controlCapabilities.structuredOutput ? ["outputSchema" as const] : [])];
     if (this.ctx.config?.outputSchema !== undefined && !this._controlCapabilities.structuredOutput) {
       throw new Error("Could not confirm that this Codex version supports config.outputSchema");
     }
@@ -1353,6 +1362,7 @@ export class CodexSessionImpl implements AgentSession {
     if (this._gate.busy) await this._gate.settled();
     if (this._state === "closed") throw new Error("Session is closed");
     if (this._draining) throw new Error("Session is draining — no new sends accepted");
+    if (options?.signal?.aborted) return { uuid: randomUUID(), result: Promise.resolve(unsentTurn()) };
 
     // No protocol-level guard — Codex's TUI demonstrates queueing of user
     // messages during an active turn, and our wire test (transcript
@@ -1462,11 +1472,6 @@ export class CodexSessionImpl implements AgentSession {
     const signal = options?.signal;
     const hasTimeout = typeof timeoutSec === "number" && timeoutSec > 0;
     if (!hasTimeout && !signal) return;
-
-    if (signal?.aborted) {
-      queueMicrotask(() => this.settleEarly(entry, "aborted"));
-      return;
-    }
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     const onAbort = () => this.settleEarly(entry, "aborted");
@@ -2990,7 +2995,7 @@ export class CodexSessionImpl implements AgentSession {
     // point can yield (usage scan, event chain), and a send() arriving in the
     // meantime starts a new turn that must not be settled by this result.
     const delivering = this._activeTurnReady;
-    const resolvedModel = this._turnModel ?? this._selectedModel ?? this.model;
+    const resolvedModel = this._turnModel ?? this.currentModel;
     let usage = this._turnUsage && resolvedModel
       ? { [resolvedModel]: { ...this._turnUsage } }
       : undefined;
@@ -3002,6 +3007,7 @@ export class CodexSessionImpl implements AgentSession {
     // instead would not work: the usage-scan path re-reads state after an
     // await, so the new turn's reset would eat the old turn's summary.
     const outcome: TurnOutcome = {
+      turnId: this._activeTurnId,
       serviceTier: this.serviceTier,
       summary: this._turnSummary,
       isError: this._turnIsError,
@@ -3052,6 +3058,7 @@ export class CodexSessionImpl implements AgentSession {
     outcome: TurnOutcome,
   ): Promise<void> {
     const result: TurnResult = {
+      ...(outcome.turnId ? { conversationTurnId: outcome.turnId } : {}),
       ...(outcome.serviceTier ? { serviceTier: outcome.serviceTier } : {}),
       summary: outcome.summary,
       usage,
