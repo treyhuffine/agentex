@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
 import { CodexSessionImpl } from "../../../src/providers/codex/session.js";
@@ -1958,6 +1958,39 @@ describe("CodexSession — turn selection overrides", () => {
   });
 });
 
+describe("CodexSession — stdout framing", () => {
+  it("scans each fragment once and delivers complete replies across chunk boundaries", async () => {
+    const { proc, writes } = makeFakeProc();
+    const output: string[] = [];
+    const session = new CodexSessionImpl(proc, {
+      onOutput: (_, chunk) => { output.push(chunk); },
+    }, "/tmp", "test-model", null);
+    const feed = (chunk: string) => proc.stdout!.emit("data", chunk);
+    feed(ndjson({ method: "thread/started", params: { thread: { id: "thr" } } }) + "\n");
+    const titles = [session.readTitle(), session.readTitle(), session.readTitle()];
+    const reply = (i: number, name: string, text = "") =>
+      ndjson({ id: JSON.parse(writes[i]!).id, result: { thread: { name, turns: [{ text }] } } });
+    const large = reply(0, "first", "大".repeat(512 * 1024));
+    const last = reply(2, "third");
+
+    // Count input to the newline splitter instead of timing a slow machine.
+    // Re-splitting the growing prefix would scan over 64 times the input.
+    const split = vi.spyOn(String.prototype, "split");
+    let scanned = 0;
+    try {
+      for (let i = 0; i < large.length; i += 4096) feed(large.slice(i, i + 4096));
+      for (const value of split.mock.contexts) scanned += String(value).length;
+    } finally {
+      split.mockRestore();
+    }
+    feed("\r\n\n" + reply(1, "second") + "\n" + last.slice(0, 12));
+    feed(last.slice(12) + "\n");
+    expect(await Promise.all(titles)).toEqual(["first", "second", "third"]);
+    expect(output.slice(1).join("")).toBe(large + "\r\n\n" + reply(1, "second") + "\n" + last + "\n");
+    expect(scanned).toBeLessThanOrEqual(large.length);
+  });
+});
+
 describe("CodexSession — handshake resume", () => {
   it("starts a fresh thread (thread/start) when no sessionParams are given", async () => {
     const { proc, writes } = makeRpcProc({
@@ -1970,6 +2003,7 @@ describe("CodexSession — handshake resume", () => {
     const methods = methodsWritten(writes);
     expect(methods).toContain("thread/start");
     expect(methods).not.toContain("thread/resume");
+    expect(paramsFor(writes, "thread/start")).not.toHaveProperty("excludeTurns");
     expect(session.sessionId).toBe("thr_fresh");
   });
 
@@ -2005,7 +2039,38 @@ describe("CodexSession — handshake resume", () => {
     expect(methods).toContain("thread/resume");
     expect(methods).not.toContain("thread/start");
     expect(session.sessionId).toBe("thr_existing");
-    expect(paramsFor(writes, "thread/resume")["threadId"]).toBe("thr_existing");
+    expect(paramsFor(writes, "thread/resume")).toMatchObject({ threadId: "thr_existing", excludeTurns: true });
+  });
+
+  it("retries the same resume without excludeTurns if an older server rejects that field", async () => {
+    const { proc, writes } = makeRpcProc({
+      "thread/resume": (params) => "excludeTurns" in params
+        ? new RpcError(-32602, "unknown field `excludeTurns`")
+        : { thread: { id: params.threadId, turns: [{ id: "old" }] } },
+    });
+    const session = new CodexSessionImpl(
+      proc, { sessionParams: { sessionId: "thr_old" } }, "/tmp", "test-model", "Keep these instructions.",
+    );
+    await session.handshake();
+    const params = { threadId: "thr_old", developerInstructions: "Keep these instructions." };
+    expect(writesFor(writes, "thread/resume").map((r) => r.params)).toEqual([
+      { ...params, excludeTurns: true }, params,
+    ]);
+    expect(methodsWritten(writes)).not.toContain("thread/start");
+    expect(session.sessionId).toBe("thr_old");
+  });
+
+  it("does not retry an unrelated invalid parameter or replace the saved thread", async () => {
+    const { proc, writes } = makeRpcProc({
+      "thread/resume": () => new RpcError(-32602, "invalid serviceTier"),
+    });
+    const session = new CodexSessionImpl(
+      proc, { sessionParams: { sessionId: "thr_saved" }, config: { serviceTier: "default" } },
+      "/tmp", "test-model", null,
+    );
+    await expect(session.handshake()).rejects.toThrow("invalid serviceTier");
+    expect(writesFor(writes, "thread/resume")).toHaveLength(1);
+    expect(methodsWritten(writes)).not.toContain("thread/start");
   });
 
   it("hydrates a durable Codex goal on resume via thread/goal/get", async () => {
@@ -2324,7 +2389,7 @@ describe("CodexSession — live event identity", () => {
       initialize: () => ({}),
       "thread/start": () => ({ thread: { id: "thr_1" } }),
     });
-    const session = new CodexSessionImpl(proc, { onEvent: (e) => events.push(e) }, "/tmp", "m", null);
+    const session = new CodexSessionImpl(proc, { onEvent: (e) => { events.push(e); } }, "/tmp", "m", null);
     await session.handshake();
 
     const stdout = (proc as unknown as { stdout: EventEmitter }).stdout;
@@ -2348,7 +2413,7 @@ describe("CodexSession — live event identity", () => {
       initialize: () => ({}),
       "thread/start": () => ({ thread: { id: "thr_1" } }),
     });
-    const session = new CodexSessionImpl(proc, { onEvent: (e) => events.push(e) }, "/tmp", "m", null);
+    const session = new CodexSessionImpl(proc, { onEvent: (e) => { events.push(e); } }, "/tmp", "m", null);
     await session.handshake();
 
     const stdout = (proc as unknown as { stdout: EventEmitter }).stdout;

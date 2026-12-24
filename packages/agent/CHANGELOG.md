@@ -1,3 +1,7 @@
+## Unreleased
+
+- Codex resumes long chats without returning the entire conversation to Agentex. If a server rejects the new option, Agentex retries the same thread without it. Large replies are read in one pass so a long history no longer exhausts the startup timeout while Agentex reads it.
+
 ## 0.0.60 - Personal repository metadata
 
 - Update the repository, homepage and issue links to `treyhuffine/agentex` after the GitHub ownership transfer. No runtime changes.
