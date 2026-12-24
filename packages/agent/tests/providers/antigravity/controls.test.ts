@@ -15,11 +15,9 @@ describe("Antigravity native structured output", () => {
   it("preserves native structured output and rejects a schema change", async () => {
     const session = await createAntigravitySession({ config: { command: MOCK, outputSchema }, env: { MOCK_AGY_STRUCTURED_OUTPUT: JSON.stringify({ answer: "native" }) } });
     try {
-      expect(session.controls!.capabilities.structuredOutput).toBe(true);
-      expect((await session.controls!.sendMessage({ content: [{ type: "text", text: "answer" }], outputSchema: { type: "array" } })).status).toBe("unsupported");
-      const sent = await session.controls!.sendMessage({ content: [{ type: "text", text: "answer" }], outputSchema });
-      expect(sent.status).toBe("ok");
-      if (sent.status === "ok") expect((await sent.value.result).structuredOutput).toEqual({ answer: "native" });
+      expect(session.controls!.capabilities.structuredOutput).toBe("session");
+      await expect(session.send({ content: [{ type: "text", text: "answer" }], outputSchema: { type: "array" } })).rejects.toMatchObject({ code: "unsupported_message" });
+      expect((await (await session.send("answer")).result).structuredOutput).toEqual({ answer: "native" });
     } finally { await session.close(); }
   });
 

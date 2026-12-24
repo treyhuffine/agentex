@@ -1,5 +1,6 @@
-import { AGY_CONTROLS } from "./controls.js";
-import { createSessionControls, type SessionControls } from "../../control-plane.js";
+import { createSessionControls, stopTaskWith, type SessionControls } from "../../control-plane.js";
+import { checkMessage, messageText, type SessionMessage } from "../../messages.js";
+import { agyControlCapabilities } from "./capabilities.js";
 import { unsupportedSessionTelemetry } from "../../telemetry/integration.js";
 import type {
   AgentSession,
@@ -70,7 +71,7 @@ export async function createAntigravitySession(ctx: SessionContext): Promise<Age
  * `send()` starts a new one on the same conversation with `--conversation`.
  */
 class AntigravitySession implements AgentSession {
-  readonly controls: SessionControls;
+  readonly controls: SessionControls = createSessionControls(this, agyControlCapabilities);
   private _state: SessionState = "idle";
   private conversationId: string | null;
   private connection: AgyConnection | null = null;
@@ -104,13 +105,6 @@ class AntigravitySession implements AgentSession {
     instructions: string | null,
     skills: AgySkills | null,
   ) {
-    const stableJson = (value: unknown) => JSON.stringify(value, (_key, item: unknown) => item && typeof item === "object" && !Array.isArray(item) ? Object.fromEntries(Object.entries(item as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) : item);
-    this.controls = createSessionControls(this, { ...AGY_CONTROLS, structuredOutput: ctx.config?.outputSchema !== undefined }, {
-      sendMessage: async (message, options) => {
-        if (message.outputSchema && stableJson(message.outputSchema) !== stableJson(ctx.config?.outputSchema)) return { status: "unsupported", reason: "Antigravity output schema is fixed at session startup; restart/resume to change it" };
-        return { status: "ok", value: await this.send(message.content.map(part => part.type === "text" ? part.text : "").join("\n"), options) };
-      },
-    });
     this.cwd = ctx.cwd ?? process.cwd();
     this.conversationId = readAgyResumeId(ctx.sessionParams, this.cwd);
     this.instructions = instructions;
@@ -136,7 +130,8 @@ class AntigravitySession implements AgentSession {
     return this._state;
   }
 
-  async send(message: string, options?: SendOptions): Promise<SendHandle> {
+  async send(input: string | SessionMessage, options?: SendOptions): Promise<SendHandle> {
+    const message = messageText(checkMessage(input, this.controls.capabilities));
     if (this._state === "closed") throw new Error("Session is closed");
     if (this.draining) throw new Error("Session is draining — no new sends accepted");
     if (this.active) {
@@ -376,8 +371,8 @@ class AntigravitySession implements AgentSession {
     return { cancelled: false };
   }
 
-  async stopTask(_taskId: string): Promise<StopTaskResult> {
-    return { stopped: false };
+  stopTask(taskId: string): Promise<StopTaskResult> {
+    return stopTaskWith(this.controls, taskId);
   }
 
   setGoal(objective: string, options?: GoalOptions): Promise<SetGoalResult> {

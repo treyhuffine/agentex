@@ -15,7 +15,9 @@ const agyResult = status => ({ event: "result", result: { conversation_id: id, s
 function terminal(interrupted = false) {
   if (!active) return;
   if (provider === "codex") note("turn/completed", { threadId: id, turn: { id: active, status: interrupted ? "interrupted" : "completed" } });
-  else if (provider === "claude") write({ type: "result", uuid: `result-${active}`, subtype: "success", session_id: id, result: "contract done", is_error: false, stop_reason: interrupted ? "interrupt" : "end_turn" });
+  else if (provider === "claude") write({ type: "result", uuid: `result-${active}`, session_id: id, ...(interrupted
+    ? { subtype: "error_during_execution", is_error: true, stop_reason: null, terminal_reason: "aborted_streaming" }
+    : { subtype: "success", result: "contract done", is_error: false, stop_reason: "end_turn" }) });
   else if (provider === "pi") write({ type: "agent_end", messages: [] });
   else if (provider === "antigravity") write(agyResult(interrupted ? "INTERRUPTED" : "SUCCESS"));
   active = null;

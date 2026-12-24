@@ -251,7 +251,8 @@ describe("Antigravity session", () => {
       { cwd: dir, config: { instructionsFile } },
     );
     const handle = await session.send("one");
-    setTimeout(() => void session.interrupt(), 200);
+    await vi.waitFor(() => expect(session.sessionId).toMatch(/^mock-conv-\d+$/), { timeout: 5000 });
+    await session.interrupt();
     expect((await handle.result).status).toBe("aborted");
     // The interrupt ended the process; the next send resumes the conversation.
     expect((await sendAndWait(session, "two")).summary).toBe("echo: two");

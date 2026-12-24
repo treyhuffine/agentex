@@ -158,8 +158,6 @@ await manager.setApiKey("anthropic", apiKey, { cwd });
 
 OAuth uses `beginOAuth()` followed by `completeOAuth()`. Disconnect is capability-gated against the running OpenCode schema. The tested OpenCode 1.3.2 profile uses `DELETE /auth/{providerID}`. Unknown credential-ID schemas are reported unsupported instead of guessing which credential to delete.
 
-Native conversation fork, snapshot/revert, correlated steering, structured messages, live configuration and background process controls are exposed through the additive `sessionControls(session)` API. Check runtime capabilities before using native operations. See [native controls and provider support](docs/native-controls.md). Existing send and resume behavior is unchanged.
-
 Capabilities (sessions, modes, skills, workspaces, MCP, model discovery, quota probing, instructions, concurrent send, cancel queued messages, stop task) are declared on each module's `capabilities` field — check `provider.capabilities` to branch on what's supported. ACP providers set `dynamicCapabilities: true` (their real capability set is negotiated at the ACP `initialize` handshake). Skill-aware providers also report:
 
 - `skillInventory` — `"provider-init"` for Claude's runtime inventory, `"local-discovery"` for Codex, or `"none"`.
@@ -336,6 +334,7 @@ interface ProviderConfig {
   mode?: string;                    // cursor, antigravity: --mode <mode>; not for plan mode
   modeId?: string;                  // select an operating mode from listModes() (codex/ACP/antigravity)
   planMode?: boolean;               // read-only "plan" mode (claude/codex/cursor/opencode/antigravity)
+  outputSchema?: object;            // JSON Schema for the answer (claude/codex/antigravity, OpenCode 1 sessions); others refuse it
   planTools?: boolean;              // turn on the agent's to-do tool so the session reports `plan` events (claude/codex/opencode)
   workspace?: { strategy: "worktree"; baseBranch?: string; branchName?: string };
 }
@@ -372,6 +371,7 @@ interface ExecutionResult {
   costUsd: number | null;
   model: string | null;
   summary: string | null;
+  structuredOutput?: unknown;       // the parsed answer, when config.outputSchema was set
   sessionParams: Record<string, unknown> | null;
   sessionDisplayId: string | null;
   clearSession: boolean;
@@ -578,7 +578,7 @@ await followUp.result;
 await session.close();
 ```
 
-`session.send()` returns a `SendHandle` with a synchronously-available `uuid` and a `result: Promise<TurnResult>`. `TurnResult` carries `summary`, `usage`, `costUsd`, and a `status` of `completed | failed | max_turns | max_budget | aborted | timeout`. Handle elicitations (MCP forms), hook callbacks, and interrupts through the corresponding `SessionContext` callbacks.
+`session.send()` returns a `SendHandle` with a synchronously-available `uuid` and a `result: Promise<TurnResult>`. `TurnResult` carries `summary`, `structuredOutput`, `usage`, `costUsd`, and a `status` of `completed | failed | max_turns | max_budget | aborted | timeout`. Handle elicitations (MCP forms), hook callbacks, and interrupts through the corresponding `SessionContext` callbacks.
 
 ### Bounding a turn (timeout / abort)
 
@@ -644,7 +644,7 @@ else console.log("Too late — the agent already drained it.");
 
 ### Stopping one background task
 
-A turn can spawn work that outlives it — a backgrounded shell (`next dev`, a test watcher) or an async subagent. For providers with `capabilities.stopTask = true` (Claude and a supported OpenCode runtime), `session.stopTask(taskId)` kills **one** such task without disturbing the session or its other tasks. This is distinct from `interrupt()` (ends the whole active turn, and can't reach a detached background process) and `close()` (kills the entire session).
+A turn can spawn work that outlives it — a backgrounded shell (`next dev`, a test watcher) or an async subagent. For providers with `capabilities.stopTask = true` (Claude and OpenCode 2), `session.stopTask(taskId)` kills **one** such task without disturbing the session or its other tasks. This is distinct from `interrupt()` (ends the whole active turn, and can't reach a detached background process) and `close()` (kills the entire session).
 
 ```typescript
 // taskId comes from a background-task lifecycle event (see below).
@@ -652,7 +652,7 @@ const { stopped } = await session.stopTask(taskId);
 if (stopped) console.log("Asked the CLI to kill that task.");
 ```
 
-`stopTask()` is always callable. For providers with `stopTask = false` it returns `{ stopped: false }` immediately. Read `sessionControls(session).capabilities.stopTask` for effective support: OpenCode requires a proved v2.4.1+ experimental job-cancel API and verifies that the job belongs to this session before cancelling it. The typed control API returns unsupported when the native operation is unavailable. For Claude it sends a `stop_task` control_request; the **CLI/harness** owns the process and performs the kill (the model is never in the loop). The acknowledgement carries no payload, so `stopped: true` just means "accepted" — an unknown or already-ended `taskId` (or a closed session) yields `{ stopped: false }`. The task's terminal status arrives asynchronously on the event stream as its next `task_updated` / `task_notification`.
+`stopTask()` is always callable. Where it can't stop one task, it returns `{ stopped: false }`. `sessionControls(session).stopTask()` does the same and says why. For Claude it sends a `stop_task` control_request; the **CLI/harness** owns the process and performs the kill (the model is never in the loop). For OpenCode 2 it cancels the job, after checking that the job belongs to this session. `stopped: true` just means "accepted", and some Claude versions accept a `taskId` they don't know. The task's terminal status arrives on the event stream, as its next `background_task` event.
 
 Claude, Codex, OpenCode 2 and Antigravity advertise
 `capabilities.backgroundTaskEvents = true` and emit a first-class
@@ -767,6 +767,31 @@ builds its list one call at a time, so agentex follows the calls in order and
 reports a change once the call's result confirms it. A subagent's private list
 is not reported, but Claude's Tasks are one list shared with the subagents the
 session starts, so their updates move it too.
+
+### Read, branch, revert and steer
+
+Read a saved conversation as turns, and copy it up to any of them, by session id and without a live session:
+
+```typescript
+import { providerConversations, sessionControls } from "@agentex/agent";
+
+const conversations = providerConversations(claude);
+const saved = await conversations.read(sessionId, { cwd });
+if (saved.status === "ok") {
+  const turnId = saved.value.turns[0]!.id;
+  const branch = await conversations.fork(sessionId, { kind: "after_turn", turnId }, { cwd });
+}
+```
+
+On a live session, `sessionControls(session)` takes turns back, adds to the turn that is running, changes the model or effort without a restart, and stops background work. `send()` also takes images and an output schema:
+
+```typescript
+const { result } = await session.send({
+  content: [{ type: "text", text: "What is wrong here?" }, { type: "image", source: { type: "base64", mediaType: "image/png", data } }],
+});
+```
+
+Providers differ in what they can do. Each operation uses the provider's own, and answers `unsupported` where there is none. [Native controls](docs/native-controls.md) has the full API and a table of what each provider supports.
 
 ### Graceful shutdown with `drain()`
 
@@ -1467,6 +1492,9 @@ registerProvider(myProvider);
 ### Execution
 - `provider.execute(ctx)` — run a single turn.
 - `provider.createSession?(ctx)` — start a multi-turn session (when `capabilities.sessions`).
+- `providerConversations(provider)` — `read` and `fork` a saved conversation by session id.
+- `sessionControls(session)` — `revert`, `steer`, `reconfigure`, `stopTask` and background processes on a live session.
+- `restartSession(provider, session, ctx, changes)` — reopen the same conversation with other settings.
 - `executeAll(tasks, { cancelOnFailure?, signal? })` — run multiple executions concurrently.
 
 ### Auth

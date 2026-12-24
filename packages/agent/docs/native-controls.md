@@ -1,141 +1,177 @@
-# Native session controls
+# Native controls
 
-`sessionControls(session)` exposes typed native conversation and process operations. Existing `send(string)`, concurrent-send behavior, `cancel`, `stopTask`, resume, saved history, model selection, plan events and background task events retain their existing meaning. Those features predate this API.
+What you can do with a chat besides sending the next message: read it, branch it, take turns back, add to the turn that is running, change its settings, and stop its background work. Each one uses the provider's own operation. Where a provider has none, you get a typed `unsupported`, never an imitation.
+
+There are two places to look.
+
+| | Works on | Use it for |
+| --- | --- | --- |
+| `providerConversations(provider)` | a saved conversation, by session id | read, fork |
+| `sessionControls(session)` | a live session | revert, steer, reconfigure, background work |
+
+`session.send()` also takes images and an output schema now. `send(string)`, queued sends, `cancel`, `interrupt`, resume and saved history work as they did.
 
 ```ts
-import { getProvider, sessionControls } from "@agentex/agent";
+import { getProvider, providerConversations, sessionControls } from "@agentex/agent";
 
-const session = await getProvider("codex").createSession!({ cwd: process.cwd() });
-try {
-  const controls = sessionControls(session);
-  // Runtime capabilities describe this binary, protocol, and session.
-  if (controls.capabilities.fork.includes("turn")) {
-    const fork = await controls.fork({ kind: "turn", id: "native-completed-turn-id" });
-    if (fork.status === "ok") console.log(fork.value.sessionId);
-  }
-} finally {
-  await session.close();
+const codex = getProvider("codex");
+const conversations = providerConversations(codex);
+
+const saved = await conversations.read(sessionId, { cwd });
+if (saved.status !== "ok") throw new Error(saved.reason);
+for (const turn of saved.value.turns) console.log(turn.id, turn.prompt);
+
+// Try another approach from the second turn on. The original stays as it is.
+const branch = await conversations.fork(sessionId, { kind: "before_turn", turnId: saved.value.turns[1]!.id }, { cwd });
+if (branch.status === "ok") {
+  const session = await codex.createSession!({ cwd, sessionParams: { sessionId: branch.value.sessionId } });
 }
 ```
 
-The static `provider.capabilities.controlPlane` is an upper bound. Read `session.controls.capabilities` (or the helper) after opening the session for effective support. A missing binary feature, SDK, negotiated attachment type or native history format reduces support. Third-party providers and sessions compiled before this addition remain valid; the helper supplies typed unsupported results for missing controls.
+`pnpm demo:controls --provider codex --session <id>` does the same from a terminal, without running the model.
 
-From `packages/agent`, run `pnpm demo:controls --provider codex --session <native-id>`
-to inspect an existing conversation without inference. The example also accepts
-one explicit fork boundary; run it without required arguments to see usage.
-For the optional Claude history surface, install a compatible
-`@anthropic-ai/claude-agent-sdk` in the host project. See the
-[Claude SDK implementation choice](claude-sdk.md).
+## Results
 
-Every operation returns `ControlResult<T>`: `ok` includes its native outcome, `unsupported` explains unavailable semantics, `rejected` identifies a closed/busy session, stale turn or invalid boundary, and `failed` reports a native/transport failure. An uncertain mutation can report `mayHaveApplied: true`; inspect authoritative native history before retrying it. Unsupported operations do not fall back to prompting a model or modifying transcript files.
+Every operation resolves to a `ControlResult<T>`. None of them throws.
 
-## Provider support matrix
+| `status` | Meaning |
+| --- | --- |
+| `ok` | It worked. The result is in `value`. |
+| `unsupported` | This provider, or the version installed, can't do it. |
+| `rejected` | It can, but not this. `code` is `busy`, `closed`, `stale_turn`, `invalid_boundary`, `invalid_input` or `not_found`. Nothing changed. |
+| `failed` | It was tried and didn't work. |
 
-This is the implemented upper bound. Runtime gates below can reduce support.
-“No” returns typed unsupported. Text parts remain usable for every session provider.
+`failed` also has `mayHaveApplied`. It is `false` when the provider answered no, and `true` when nobody can say, such as a connection that dropped after the request went out. Read the conversation before you try again.
 
-| Provider | Fork boundary | Snapshot | Conversation revert | Expected-turn steer | Image sources / structured output | Configuration without restart | Background controls |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Claude | latest, through message | Official SDK active chain | No | No | URL, base64 / startup schema | model live; effort next turn | native task stop |
-| Codex | latest, through completed turn | native full/paginated history | before turn, persistent paginated only | Yes, native expected turn and echoed acceptance | URL, base64, file / per-message or configured schema | model, effort, service tier, mode next turn | experimental native list/terminate |
-| OpenCode | latest, before message | native messages | before message on v2.4.1+, `files:false`, no existing staged revert | No | v1 base64; v2 URL, base64, file / v1 schema-gated structured output; v2 No | model, effort, mode next turn | experimental owned-job stop on proved v2.4.1+ |
-| Pi | before selected user message, isolated native worker | native messages plus fork selectors | No | No | base64 / No | model, thinking live, acknowledged and read back | No |
-| Gemini (ACP) | No | No | No | No | negotiated base64 / No | negotiated model, mode, thinking | No |
-| Copilot (ACP) | No | No | No | No | negotiated base64 / No | negotiated model, mode, thinking | No |
-| Cursor | No | No | No | No | No / No | explicit restart/resume | No |
-| Antigravity | No | No | No | No | No / startup schema | explicit restart/resume | No |
-| OpenClaw | no persistent session transport | No | No | No | No / No | No | No |
-| Process | no persistent session transport | No | No | No | No / No | No | No |
+## Check what's supported
 
-Claude fork/snapshot require the optional official SDK and its corresponding
-exports; schema changes require restart/resume. Codex verifies method membership
-and parameter/response fields in the selected binary's generated experimental
-TypeScript protocol. Its background API is experimental, and legacy/ephemeral
-history cannot be reverted. OpenCode's version gate protects its conversation-only
-revert contract; an existing staged revert is refused because native cleanup can
-otherwise restore files even when the new request says `files:false`. Pi's native
-fork switches its owning RPC session, so Agentex uses a separate resumed worker
-and closes that worker after obtaining the new persisted session file.
+`provider.capabilities.controlPlane` and `provider.capabilities.conversations` are the most a provider can do. A live session's `controls.capabilities` is what this session can do, after checking the installed version. `probeCapabilities()` reports `conversations` for the installed version without starting a chat.
 
-OpenCode V1 output uses native `format: {type: "json_schema", schema}` only when
-the selected server's OpenAPI document proves support; native `info.structured`
-is retained in `TurnResult.structuredOutput`. V2 currently lacks that operation.
-Experimental OpenCode task cancellation first lists running jobs owned by the
-session and targets the resolved native job id; it never cancels another
-session's job or treats an acknowledgment as a terminal event.
+## Saved conversations
 
-ACP image and configuration support come from the live handshake/configuration
-options, not the provider name. Native `session/load` negotiation also determines
-safe restart/resume support. Antigravity schema support requires its selected
-binary to advertise `--json-schema`. Runtime support describes a protocol, not
-whether a particular model/account will accept an image, schema, effort or tier.
-No provider claims that approval callbacks survive restart.
+A conversation is a list of **turns**: something the person sent, and everything until they sent something else. A turn has an `id`, the `prompt`, and the provider's `messageIds`. Its `id` is what `fork()` and `revert()` take, on every provider, so nothing you build depends on whether the provider counts turns or messages. On Claude it is also the `uuid` that `send()` returned.
 
-## Conversation boundaries and readback
+`native` holds the provider's own records, unchanged. `complete` is `false` when some turns aren't listed. After Claude compacts a conversation, for example, only the turns since then are.
 
-Fork `turn` and `message` boundaries include the identified completed turn/message. `before_message` excludes the named message; `latest` copies the native head. A successful fork returns a new resumable native session id and preserves the original session. Resume the returned id explicitly through that provider's ordinary `createSession({ sessionParams: { sessionId } })` path.
+`fork()` copies the conversation into a new one and returns its session id.
 
-Revert `before_turn` and `before_message` boundaries remove the named boundary and subsequent conversation history. The result includes an authoritative native snapshot and `filesRestored: false`. It does **not** restore files, Git state, worktrees, checkpoints or running processes. Stop relevant native tasks separately. OpenCode's native revert may cancel provider-owned CodeMode background jobs; `revertMayStopBackgroundTasks` reports that consequence even though files remain unchanged. Codex does not automatically stop independent background terminals. History controls require an idle session. Boundary ids come from native snapshots or native stream events; never substitute local message indexes or host UUIDs unless the provider identifies them as native ids.
+- `{ kind: "latest" }` copies all of it
+- `{ kind: "after_turn", turnId }` keeps that turn and drops what follows
+- `{ kind: "before_turn", turnId }` drops that turn too
 
-Snapshots preserve native content in `native` and `entries[].native`, including structured content. `entries` provides native boundary selectors; Pi exposes its forkable user-message entry ids there and keeps the full messages in `native`. They do not reconstruct a conversation from streamed text. `complete: false` means omitted history still exists; use the native cursor/read API for further pages. Native history-format restrictions are enforced, including Codex's persistent paginated-history requirement for revert. Agentex never substitutes the removed `thread/rollback` method.
+Neither operation needs a live session, and neither disturbs one that is open. Both see what is saved, so during a turn they see the part written so far. Neither restores or copies files.
 
-## Steering and structured messages
+Pass the `cwd`, `env` and `config` you gave the session. Without the same `CODEX_HOME` or `CLAUDE_CONFIG_DIR`, for example, the conversation isn't found. Derived providers apply their own.
+
+For importing conversations you don't have ids for, use [saved history](../README.md#discover-and-synchronize-provider-owned-saved-history). For replaying one into your own event log after a restart, use [`attachSession()`](../README.md#reattach-after-a-restart-durable-sessions).
+
+## Take turns back
+
+```ts
+const result = await sessionControls(session).revert(turnId);
+if (result.status === "ok") render(result.value.conversation.turns);
+```
+
+`revert(turnId)` drops that turn and everything after it from the live conversation, then reads the conversation back, so `value.conversation` is what the provider has now. The session has to be idle. A `send()` made while it runs waits for it.
+
+**Files stay as they are.** So do Git state and running processes, and `filesRestored` is always `false`. On OpenCode a revert can stop the provider's own background jobs, which `revertMayStopBackgroundTasks` says.
+
+## Add to the turn that is running
 
 ```ts
 const controls = sessionControls(session);
-const expected = controls.activeTurnId;
-if (expected && controls.capabilities.steering) {
-  const accepted = await controls.steer({
-    content: [{ type: "text", text: "Focus on the failing tests first." }],
-  }, expected);
-  if (accepted.status === "ok") console.log(accepted.value.turnId);
-}
-
-const sent = await controls.sendMessage({
-  content: [
-    { type: "text", text: "Describe this image." },
-    { type: "image", source: { type: "file", path: "/absolute/image.png" } },
-  ],
-});
-if (sent.status === "ok") console.log(await sent.value.result);
+const turnId = controls.activeTurnId;
+if (turnId) await controls.steer("Look at the failing tests first.", turnId);
 ```
 
-Steering is an explicit same-turn operation. It includes the expected native turn id and returns an acceptance correlated to that id. A native race after the local check can still reject it. Ordinary concurrent sends and provider queues are not a steering acknowledgment. Tool interruption is described by `steeringInterruptsTools`; acceptance does not promise a running tool has stopped.
+`steer()` adds to the turn you name and to no other. If it has ended, you get `stale_turn` and nothing is sent. That is the difference from `send()`, which queues or starts another turn. A tool that is already running may finish first: see `steeringInterruptsTools`.
 
-Image sources are `url`, `base64` (`data` plus `mediaType`), and local `file` (`path`). Check `imageSources` before sending. Parts travel through the native persistent-message protocol; unsupported parts are rejected together, without sending a partial text-only message. Provider/model limits, image validity and image access remain native validation concerns.
+## Images and structured output
 
-`SessionMessage.outputSchema` requests native schema-constrained output where supported. Codex constrains the native final response text. Claude and Antigravity bind their schema through `ProviderConfig.outputSchema` at startup; a per-message schema must match that configuration, and native `structured_output` is exposed as `TurnResult.structuredOutput` (also `ExecutionResult.structuredOutput` for Antigravity one-shot runs). Agentex does not parse free-form text into a claimed structured result.
+```ts
+const { result } = await session.send({
+  content: [
+    { type: "text", text: "What is wrong with this screen?" },
+    { type: "image", source: { type: "file", path: "/absolute/screen.png" } },
+  ],
+  outputSchema: { type: "object", properties: { problem: { type: "string" } }, required: ["problem"], additionalProperties: false },
+});
+console.log((await result).structuredOutput);
+```
 
-## Configuration and background work
+An image is a `url`, `base64` with a `mediaType`, or a `file` with an absolute path. `capabilities.imageSources` lists which ones a session takes. If it can't take one part, `send()` throws `SessionMessageError` before any of the message goes out.
 
-`controls.reconfigure(changes)` applies only the fields listed by `liveConfiguration`. Its result states `mode: "live"` or `"next_turn"`; it never silently restarts. Use `restartSession(provider, session, originalContext, changes)` to explicitly close an idle session and resume its native id with changed configuration. No inference prompt is sent. A failed replacement leaves the old handle closed and returns `restart_failed`; preserve the native id and context for retry. Outstanding approval callbacks do not survive this restart. Endpoint/auth/MCP changes continue to use the existing startup configuration paths.
+`capabilities.structuredOutput` says when a schema can be chosen:
 
-The restart helper's `RestartConfiguration` also accepts `outputSchema`, for
-example `restartSession(provider, session, context, { outputSchema: newSchema })`.
-That startup-bound setting is intentionally absent from live reconfiguration.
+- `"message"`: with each `send()`, or for every turn with `config.outputSchema`
+- `"session"`: with `config.outputSchema` when the session starts. `restartSession()` changes it.
+- `false`: not at all
 
-`listBackgroundProcesses()` and `terminateBackgroundProcess(id)` operate on native process ids, not OS PIDs or tool item ids. Codex's experimental background-terminal APIs require schema support from the selected binary and experimental protocol opt-in. `controls.stopTask(id)` exposes Claude's native task-stop acknowledgment and OpenCode's proved, owned-job cancellation, while the legacy boolean `session.stopTask(id)` stays callable. An accepted stop is not authoritative terminal status; consume the subsequent native lifecycle event. `terminalStatus` describes the provider's status source, and does not promise every process has emitted a terminal event.
+`execute()` takes `config.outputSchema` too, on Claude, Codex and Antigravity. A provider that can't hold an answer to a schema refuses it, instead of ignoring it and answering in prose.
 
-## Verification
+## Change settings
 
-The lazy-loading architecture remains: native session implementations, protocol
-schema probes and the optional Claude SDK load only on use. This specification
-adds seven small contract/capability leaves to the measured bare-barrel graph,
-raising its exact module budget from 54 to 61. Packaging tests continue to forbid
-eager native transports and SDKs, and enforce that revised budget.
+```ts
+await sessionControls(session).reconfigure({ model: "gpt-5.5", effort: "high" });
+```
 
-`tests/conformance/adapter-contract.ts` is shared by every built-in session transport (Claude, Codex, OpenCode, Pi, Cursor, Antigravity, Gemini and Copilot). The registry test also covers the sessionless Process and OpenClaw providers. Deterministic protocol peers exercise string and structured-text callers, unsupported operations, stale steering, transport/process crash, hung turns, interrupt, duplicate terminal notifications, symlink cwd and available permission/question round trips. Handshake transports also exercise abort during hung startup. Provider-specific tests verify exact native requests, history boundaries, readback, schema gates and worker deadlines.
+`reconfigure()` changes `model`, `effort`, `thinking`, `modeId` or `serviceTier` without a restart, for the ones in `capabilities.liveConfiguration`. If one of them can't change, none do. `applied` is what the provider settled on, and `mode` says whether it took effect at once (`live`) or from the next turn (`next_turn`).
 
-No conformance test calls a paid model. Live verification and its limits are recorded in the PR; protocol fixtures prove library behavior, not account/model availability.
+`restartSession()` does the rest: it closes an idle session and reopens the same conversation with other settings, without running the model.
 
-## Native references
+```ts
+const restarted = await restartSession(provider, session, context, { outputSchema });
+if (restarted.status === "ok") ({ session, context } = restarted.value);
+```
+
+What `reconfigure()` changed carries over. Everything that can be checked is checked before closing. If reopening fails, the old session is closed and its conversation is still saved under the same id. Approvals that were waiting are gone.
+
+## Background work
+
+- `stopTask(taskId)` asks one [`background_task`](../README.md#stopping-one-background-task) to stop. `accepted` means the provider took the request. The task's own event says when it has stopped. `session.stopTask()` is the same call with a yes-or-no answer.
+- `listBackgroundProcesses()` and `terminateBackgroundProcess(id)` cover commands that Codex leaves running. The ids are Codex's, not process ids, and they are not `background_task` ids, which on Codex are its subagents.
+
+## Provider support
+
+| Provider | Read and fork | Revert | Steer | Images | Output schema | Change without a restart | Background work |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Codex | Yes | Yes | Yes | URL, base64, file | each message | model, effort, service tier, mode | list and end commands |
+| Claude | Yes, with the Agent SDK | No | No | URL, base64 | session | model, effort | stop one task |
+| OpenCode 2 | Yes | Yes | No | URL, base64, file | No | model, effort, mode | stop one task |
+| OpenCode 1 | Yes | No | No | base64 | each message | model, effort, mode | No |
+| Pi | Yes | No | No | base64 | No | No | No |
+| Gemini, Copilot (ACP) | No | No | No | base64, if the agent says so | No | what the agent offers | No |
+| Antigravity | No | No | No | No | session | No | No |
+| Cursor | No | No | No | No | No | No | No |
+| Process, OpenClaw | No sessions | | | | | | |
+
+`restartSession()` works on every provider with sessions, as long as it can resume.
+
+**Codex.** Agentex asks the installed binary for its own protocol once per version, and offers what is in it. Without that, chat works and these controls stay off. Reading and forking use a short-lived app-server, because a fork made inside a live session's process stays locked to it. Reverting needs a saved thread in Codex's current history format. Ending background commands is experimental in Codex.
+
+**Claude.** Reading and forking need the optional package `@anthropic-ai/claude-agent-sdk` in your project. It neither starts Claude nor runs the model ([why it is used only for this](claude-sdk.md)).
+
+**OpenCode.** Reverting and stopping a task need OpenCode 2.4.1 or later. If someone has an unfinished revert open in OpenCode itself, `revert()` answers `busy`, since replacing it could restore files.
+
+**Pi.** Pi can change the model and thinking level of a running session, but that also changes the person's default for every other Pi session, so use `restartSession()`. Its steering names no turn, so a message that just missed one would wait for the next. A fork keeps only turns the agent has answered.
+
+**ACP.** Images, settings and resume come from what the agent advertises when it starts, not from its name. An agent that settles on another value than you asked for has that value in `applied`.
+
+## Custom providers
+
+Everything here is optional on `ProviderModule` and `AgentSession`, and both helpers answer `unsupported` for a provider without it. To add support, declare `capabilities.conversations` and set `conversations` with `createConversations()`, and give a session its `controls` with `createSessionControls()`. They do the shared checks, and your code does the native work. Throw `ControlFailure` to answer with a particular result.
+
+## Tests
+
+`pnpm test` runs one contract over every provider (`tests/conformance`) and each provider's requests against stand-ins.
+
+`pnpm test:real-controls` runs the real Codex, Claude Code, OpenCode 1 and 2, and Pi against a model server inside the test. It needs no account and no network, costs nothing, and keeps to temporary folders. It skips a CLI that isn't installed. Run it when you change a provider's controls or update a CLI. The real Gemini, Copilot, Cursor and Antigravity are not covered.
+
+## Provider references
 
 - [Codex app-server protocol](https://learn.chatgpt.com/docs/app-server)
 - [Claude Agent SDK TypeScript reference](https://platform.claude.com/docs/en/agent-sdk/typescript)
 - [Agent Client Protocol](https://agentclientprotocol.com/protocol/overview)
 - [Pi RPC commands](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/rpc-commands.md)
 - [OpenCode server API](https://opencode.ai/docs/build/api)
-- [OpenCode V1 structured output](https://github.com/anomalyco/opencode/blob/dev/services/site/src/docs/v1/content/sdk.mdx)
 - [Antigravity headless CLI](https://antigravity.google/docs/cli/headless)
-
-T3 Code informed the separation of adapter controls, native session ownership and a reusable conformance contract. Application policy, cross-provider conversation transfer, account routing and file checkpoint restoration remain outside this library API.

@@ -32,3 +32,14 @@ export function claudeEffortFromFlagValue(value: string): string {
   }
   return value;
 }
+
+/**
+ * The same choice as live settings, or null for a level only a restart can set.
+ * Ultra is `xhigh` with ultracode on. Every other level turns ultracode off, or
+ * leaving ultra would keep it.
+ */
+export function claudeEffortSettings(effort: string): { effortLevel: string; ultracode: boolean } | null {
+  const canonical = claudeEffortFromFlagValue(effort);
+  if (!(CLAUDE_EFFORTS as readonly string[]).includes(canonical)) return null;
+  return canonical === "ultra" ? { effortLevel: "xhigh", ultracode: true } : { effortLevel: canonical, ultracode: false };
+}

@@ -1,4 +1,5 @@
-import { OPENCODE_CONTROLS } from "./controls.js";
+import { openCodeControlCapabilities, openCodeConversationCapabilities } from "./capabilities.js";
+import { createConversations } from "../../conversations.js";
 import type { ProviderModule, SessionContext, AgentSession } from "../../types.js";
 import { opencodeSessionCodec } from "./codec.js";
 import { resolveAuthForProvider } from "../../utils/auth.js";
@@ -7,7 +8,8 @@ import { EMULATED_GOAL_CAPABILITY } from "../../goals/index.js";
 export const opencodeProvider: ProviderModule = {
   type: "opencode",
   capabilities: {
-    controlPlane: OPENCODE_CONTROLS,
+    controlPlane: openCodeControlCapabilities,
+    conversations: openCodeConversationCapabilities,
     sessions: true,
     modelDiscovery: true,
     quotaProbing: false,
@@ -63,6 +65,7 @@ export const opencodeProvider: ProviderModule = {
     canDisconnect: (providerId, ctx) => import("./manager.js").then((m) => m.openCodeUpstreamProviders.canDisconnect(providerId, ctx)),
     disconnect: (providerId, ctx) => import("./manager.js").then((m) => m.openCodeUpstreamProviders.disconnect(providerId, ctx)),
   },
+  conversations: createConversations(openCodeConversationCapabilities, async () => (await import("./conversations.js")).openCodeConversations),
   attachHistory: (record, options) => import("./history.js").then((m) => m.attachOpenCodeHistory(record, options)),
   savedHistory: {
     probe: (options) => import("./saved-history.js")

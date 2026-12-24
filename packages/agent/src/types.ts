@@ -1,10 +1,14 @@
 import type { NativeTitleOptions } from "./titles.js";
 import type { ControlCapabilities, SessionControls } from "./control-plane.js";
-export type { ControlResult, ControlCapabilities, ControlHooks, SessionControls, ForkBoundary, RevertBoundary, SessionMessage, MessagePart, ConversationSnapshot, BackgroundProcess, LiveConfiguration, RestartConfiguration } from "./control-plane.js";
+import type { ConversationCapabilities, ConversationOps } from "./conversations.js";
+import type { SessionMessage } from "./messages.js";
 /** Static declaration of what a provider supports. */
 export interface ProviderCapabilities {
   /** Static upper bound; session.controls.capabilities is authoritative for its native transport. */
   controlPlane?: ControlCapabilities;
+  /** Static upper bound for `conversations`. An operation answers `unsupported`
+   * when the installed CLI, or an optional package it needs, can't do it. */
+  conversations?: ConversationCapabilities;
   /** Native metadata controls. These never imply automatic naming or library emulation. */
   sessionTitleRead?: boolean;
   sessionTitleWrite?: boolean;
@@ -75,10 +79,9 @@ export interface ProviderCapabilities {
    * disturbing the session or its other tasks. When `false`, `stopTask()` is
    * still callable but always returns `{ stopped: false }`.
    *
-   * Claude exposes `stop_task`; OpenCode can cancel an owned native background
-   * job on proved v2 experimental protocols. This is a static upper bound;
-   * session.controls.capabilities.stopTask reports effective runtime support.
-   * The model is not involved.
+   * Claude exposes `stop_task`; OpenCode 2 can cancel a background job. This is
+   * a static upper bound: session.controls.capabilities.stopTask reports what
+   * the running CLI supports. The model is not involved.
    */
   stopTask: boolean;
   /**
@@ -145,7 +148,8 @@ export interface ProviderCapabilities {
   strictMcpIsolation?: boolean;
   /** Connected upstream-provider credentials can be removed safely. */
   upstreamProviderDisconnect?: boolean;
-  /** Selection changes can be applied without starting a new host chat. */
+  /** Selection changes can be applied without starting a new host chat, by restarting the
+   *  session if need be. `controlPlane.liveConfiguration` lists what changes without that. */
   sessionModelChange?: boolean;
   sessionVariantChange?: boolean;
   sessionEffortChange?: boolean;
@@ -434,6 +438,9 @@ export interface ProviderModule {
   localHistory?: import("./history/types.js").LocalHistoryOps;
   /** Discover and read provider-owned saved sessions without storage coupling. */
   savedHistory?: import("./history/types.js").SavedHistoryOps;
+  /** Read or fork one saved conversation by session id. Use providerConversations()
+   *  for a typed answer from providers without it. */
+  conversations?: ConversationOps;
 }
 
 // Result of looking up a transcript for a given session.
@@ -720,8 +727,9 @@ export interface ProviderEndpointConfig {
 export interface ProviderConfig {
   command?: string;
   model?: string;
-  /** Native persistent-session output schema, where supported. Check runtime controls.
-   * Some transports bind this at startup; changing it requires restart/resume. */
+  /** JSON Schema the provider holds every answer to. The parsed answer is on the
+   * result's `structuredOutput`. Honored where `controlPlane.structuredOutput` is
+   * set, and refused rather than ignored everywhere else. */
   outputSchema?: Record<string, unknown>;
   /** Provider-native model variant, independent from reasoning effort. OpenCode
    *  only: a variant of the model's own that isn't an effort level (those are
@@ -2038,7 +2046,7 @@ export interface SendOptions {
 
 /** A persistent session handle for multi-turn conversations. */
 export interface AgentSession {
-  /** Additive native controls; use sessionControls() for old/custom providers. */
+  /** Native controls. Use sessionControls() for sessions from custom providers. */
   readonly controls?: SessionControls;
   /** Latest speed observation. Change config.serviceTier by resuming a session. */
   readonly serviceTier?: ServiceTierState;
@@ -2076,10 +2084,14 @@ export interface AgentSession {
    * Multiple concurrent sends may resolve with the same shared `TurnResult`
    * if the CLI coalesces them. See `SendHandle` JSDoc.
    *
+   * Pass a `SessionMessage` to send images or ask for structured output.
+   * `controls.capabilities` says what this session takes. Anything it doesn't
+   * take throws `SessionMessageError` before any part is sent.
+   *
    * Pass `SendOptions` to bound this turn with a timeout and/or abort signal.
    * Throws if the session is closed or `drain()`ing.
    */
-  send(message: string, options?: SendOptions): Promise<SendHandle>;
+  send(message: string | SessionMessage, options?: SendOptions): Promise<SendHandle>;
 
   /**
    * Cancel a previously-sent message that is still queued in the CLI.
@@ -2099,6 +2111,7 @@ export interface AgentSession {
    * closed, or the `taskId` is unknown / already ended. The kill is performed
    * by the underlying CLI/harness (which owns the process); the model is not
    * involved and learns of the stop via the task's next lifecycle event.
+   * `controls.stopTask()` does the same and says why when it can't.
    */
   stopTask(taskId: string): Promise<StopTaskResult>;
 

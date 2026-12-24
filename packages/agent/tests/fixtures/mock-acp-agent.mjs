@@ -66,8 +66,10 @@ class MockAgent {
 
   async setSessionConfigOption(params) {
     const option = this.configOptions.find(option => option.id === params.configId);
+    if (process.env.MOCK_ACP_REFUSE === params.configId) throw new acp.RequestError(-32000, "Not on this plan");
     if (!option || !option.options.some(item => item.value === params.value)) throw new Error("Invalid native config value");
-    option.currentValue = params.value;
+    // An agent can settle on something close to what was asked.
+    option.currentValue = process.env.MOCK_ACP_SETTLE === params.configId ? option.options[0].value : params.value;
     return { configOptions: this.configOptions };
   }
 

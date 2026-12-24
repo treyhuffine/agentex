@@ -1,4 +1,5 @@
 import { observeExecution } from "../../telemetry/integration.js";
+import { withoutOutputSchema } from "../../utils/output-schema.js";
 import { withOpenCodePlanTool } from "./plan-tool.js";
 import { createWholeListPlanTracker } from "../../utils/plan.js";
 import * as path from "node:path";
@@ -24,7 +25,7 @@ import { OpenCodeEffortWithoutModelError, OpenCodeMcpIsolationError } from "../.
 import { acquireOpenCodeServer, type OpenCodeServerHandle } from "./server.js";
 
 export function executeOpenCodeProvider(ctx: ExecutionContext): Promise<ExecutionResult> {
-  return observeExecution(ctx, { context: false, rates: false }, executeOpenCodeProviderInner);
+  return observeExecution(ctx, { context: false, rates: false }, (observed) => withoutOutputSchema("opencode run", observed, executeOpenCodeProviderInner));
 }
 
 async function executeOpenCodeProviderInner(ctx: ExecutionContext): Promise<ExecutionResult> {

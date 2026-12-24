@@ -1,4 +1,7 @@
-import { createSessionControls, UNSUPPORTED_CONTROLS, type ControlCapabilities, type ControlResult, type SessionControls, type SessionMessage, type LiveConfiguration } from "../../control-plane.js";
+import { afterChange, ControlGate, createSessionControls, nativeRefusal, stopTaskWith, UNSUPPORTED_CONTROLS, type ControlCapabilities, type LiveConfiguration, type SessionControls } from "../../control-plane.js";
+import { checkMessage, type SessionMessage } from "../../messages.js";
+import { record } from "../../utils/jsonl-lines.js";
+import { assertNoOutputSchema, withoutOutputSchema } from "../../utils/output-schema.js";
 import { observeExecution } from "../../telemetry/integration.js";
 import { TelemetryStore } from "../../telemetry/store.js";
 import type { ChildProcess } from "node:child_process";
@@ -83,7 +86,10 @@ interface AcpConnection {
  *  agent binary can't hang connect()/listModes() indefinitely. */
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;
-  return Promise.race([p, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms); })]).finally(() => clearTimeout(timer));
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([p, expired]).finally(() => clearTimeout(timer));
 }
 
 /** Resume session id from sessionParams (sessionId / session_id), or null. */
@@ -94,6 +100,17 @@ function readAcpResumeId(sp: Record<string, unknown> | null | undefined): string
 }
 
 const ACP_HANDSHAKE_TIMEOUT_MS = 30_000;
+const ACP_CONFIGURE_TIMEOUT_MS = 10_000;
+
+/** ACP describes its settings by category. */
+const CONFIG_CATEGORIES = { modeId: "mode", model: "model", thinking: "thought_level" } as const;
+type AcpSetting = keyof typeof CONFIG_CATEGORIES;
+
+/** An option's choices, which an agent may put in groups. */
+function configChoices(option: Record<string, unknown>): string[] {
+  const choices = (value: unknown): Record<string, unknown>[] => (Array.isArray(value) ? value as unknown[] : []).map((item) => record(item) ?? {});
+  return choices(option["options"]).flatMap((item) => Array.isArray(item["options"]) ? choices(item["options"]) : [item]).map((item) => String(item["value"]));
+}
 
 interface AcpSdk {
   ndJsonStream(
@@ -109,17 +126,18 @@ export async function createAcpSession(
   deps: AcpSessionDeps,
   ctx: SessionContext,
 ): Promise<AgentSession> {
+  assertNoOutputSchema(deps.provider, ctx.config);
   const session = new AcpSession(deps, ctx);
   await session.connect();
   return session;
 }
 
-export class AcpSession implements AgentSession {
-  private controlBusy = false;
-  private controlDeadline = 0;
+class AcpSession implements AgentSession {
+  private readonly _gate = new ControlGate();
   readonly controls: SessionControls;
   private readonly controlCapabilities: ControlCapabilities = { ...UNSUPPORTED_CONTROLS, terminalStatus: "native", approvalsSurviveRestart: false };
-  private configOptions: Array<Record<string, unknown>> = [];
+  /** Settings the agent offers, and the modes older agents list on their own. */
+  private configOptions: Record<string, unknown>[] = [];
   private modes: string[] = [];
   private endTransport!: () => void;
   private readonly transportEnded = new Promise<void>(resolve => { this.endTransport = resolve; });
@@ -148,27 +166,8 @@ export class AcpSession implements AgentSession {
     private readonly ctx: SessionContext,
   ) {
     this.controls = createSessionControls(this, this.controlCapabilities, {
-      sendMessage: async (message, options) => ({ status: "ok", value: await this.sendContent(message, options) }),
-      reconfigure: (changes) => this.controlOperation(async () => {
-        const operations: Array<() => Promise<unknown>> = [];
-        for (const [key, value] of Object.entries(changes)) {
-          const category = key === "modeId" ? "mode" : key === "model" ? "model" : key === "thinking" ? "thought_level" : null;
-          const option = category && this.configOptions.find(o => o["category"] === category);
-          if (option && this.connection?.setSessionConfigOption) {
-            const values = (Array.isArray(option["options"]) ? option["options"] : []).flatMap((o: Record<string, unknown>) => Array.isArray(o["options"]) ? o["options"] : [o]);
-            if (!values.some((o: Record<string, unknown>) => o["value"] === value)) return { status: "rejected", code: "invalid_input", reason: `Unknown ACP ${key} value` };
-            operations.push(async () => {
-              const response = await this.protocolOperation(this.connection!.setSessionConfigOption!({ sessionId: this._sessionId, configId: option["id"], value }), 10_000, "acp set config");
-              if (response.configOptions) this.observeConfiguration({ configOptions: response.configOptions });
-            });
-          } else if (key === "modeId" && this.connection?.setSessionMode && this.modes.includes(String(value))) {
-            const modeId = this.deps.transformers?.modeId?.(String(value)) ?? value;
-            operations.push(() => this.protocolOperation(this.connection!.setSessionMode!({ sessionId: this._sessionId, modeId }), 10_000, "acp set mode"));
-          } else return { status: "unsupported", reason: `ACP ${key} is not advertised by this session` };
-        }
-        for (const operation of operations) await operation();
-        return { status: "ok", value: { applied: changes, mode: "live" } };
-      }),
+      gate: this._gate,
+      reconfigure: (changes) => this.reconfigure(changes),
     });
     this._goals = new GoalController({
       providerType: this.deps.provider,
@@ -179,13 +178,6 @@ export class AcpSession implements AgentSession {
         if (this.ctx.onEvent) void Promise.resolve(this.ctx.onEvent(event)).catch(() => {});
       },
     });
-  }
-
-  private async controlOperation<T>(operation: () => Promise<ControlResult<T>>): Promise<ControlResult<T>> {
-    if (this.controlBusy) return { status: "rejected", code: "busy", reason: "A native control operation is already in progress" };
-    this.controlBusy = true;
-    this.controlDeadline = Date.now() + 10_000;
-    try { return await operation(); } finally { this.controlBusy = false; this.controlDeadline = 0; }
   }
 
   get sessionId(): string | null {
@@ -199,9 +191,9 @@ export class AcpSession implements AgentSession {
   // Connect — spawn + initialize + newSession
   // -------------------------------------------------------------------------
 
-  private protocolOperation<T>(promise: Promise<T>, timeout: number, label: string): Promise<T> {
-    const duration = this.controlDeadline ? Math.max(1, this.controlDeadline - Date.now()) : timeout;
-    return withTimeout(Promise.race([promise, this.transportEnded.then(() => { throw new Error("ACP transport closed"); })]), duration, label);
+  /** The SDK leaves a request pending when the agent exits, so every one also watches for that. */
+  private protocolOperation<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+    return withTimeout(Promise.race([promise, this.transportEnded.then(() => { throw new Error("ACP transport closed"); })]), timeoutMs, label);
   }
 
   async connect(): Promise<void> {
@@ -366,7 +358,6 @@ export class AcpSession implements AgentSession {
     // Drop stragglers from a finished/aborted turn (ACP events aren't turn-tagged,
     // so a late update would otherwise be attributed to the next turn).
     if (!this._turnActive && update["sessionUpdate"] !== "usage_update") return;
-    if (params.sessionId !== this._sessionId && this._sessionId !== null) return;
 
     const kind = update["sessionUpdate"];
     if (kind === "agent_message_chunk") {
@@ -457,20 +448,48 @@ export class AcpSession implements AgentSession {
       const available = (setup.modes as { availableModes?: unknown }).availableModes;
       if (Array.isArray(available)) this.modes = available.map(m => String(m.id));
     }
-    const fields: (keyof LiveConfiguration)[] = [];
-    if (this.modes.length && this.connection?.setSessionMode) fields.push("modeId");
-    if (this.connection?.setSessionConfigOption) for (const [category, field] of [["mode", "modeId"], ["model", "model"], ["thought_level", "thinking"]] as const) {
-      if (this.configOptions.some(o => o["category"] === category) && !fields.includes(field)) fields.push(field);
+    this.controlCapabilities.liveConfiguration = (Object.keys(CONFIG_CATEGORIES) as AcpSetting[])
+      .filter((setting) => this.configOption(setting) || setting === "modeId" && this.modes.length > 0 && this.connection?.setSessionMode);
+  }
+
+  private configOption(setting: AcpSetting): Record<string, unknown> | undefined {
+    return this.connection?.setSessionConfigOption && this.configOptions.find((option) => option["category"] === CONFIG_CATEGORIES[setting]);
+  }
+
+  private async reconfigure(changes: LiveConfiguration): ReturnType<SessionControls["reconfigure"]> {
+    const connection = this.connection!;
+    const sessionId = this._sessionId;
+    // The agent's own refusal is a JSON-RPC error. Anything else leaves the outcome unknown.
+    const ask = <T>(request: Promise<T>): Promise<T> => this.protocolOperation(request, ACP_CONFIGURE_TIMEOUT_MS, "acp configuration").catch((error: unknown) => {
+      const refusal = record(error);
+      throw typeof refusal?.["code"] === "number" ? nativeRefusal(String(refusal["message"] ?? "The agent refused the change")) : error;
+    });
+    const applied: LiveConfiguration = { ...changes };
+    const steps: (() => Promise<void>)[] = [];
+    // Check every value before changing any of them.
+    for (const setting of Object.keys(changes) as AcpSetting[]) {
+      const chosen = String(changes[setting]);
+      const value = setting === "modeId" ? this.deps.transformers?.modeId?.(chosen) ?? chosen : chosen;
+      const option = this.configOption(setting);
+      if (!(option ? configChoices(option) : this.modes).includes(value)) {
+        return { status: "rejected", code: "invalid_input", reason: `This agent has no ${setting} "${chosen}"` };
+      }
+      steps.push(async () => {
+        if (!option) { await ask(connection.setSessionMode!({ sessionId, modeId: value })); return; }
+        // Changing one setting can change another, so the agent answers with all of them.
+        this.observeConfiguration(await ask(connection.setSessionConfigOption!({ sessionId, configId: option["id"], value })));
+        const current = this.configOption(setting)?.["currentValue"];
+        if (typeof current === "string" && current !== value) applied[setting] = current;
+      });
     }
-    this.controlCapabilities.liveConfiguration = fields;
+    let first = true;
+    for (const step of steps) { await (first ? step() : afterChange(step)); first = false; }
+    return { status: "ok", value: { applied, mode: "live" } };
   }
 
-  async send(message: string, options?: SendOptions): Promise<SendHandle> {
-    return this.sendContent({ content: [{ type: "text", text: message }] }, options);
-  }
-
-  private async sendContent(message: SessionMessage, options?: SendOptions): Promise<SendHandle> {
-    if (this.controlBusy) throw new Error("Session is busy with a native control operation");
+  async send(input: string | SessionMessage, options?: SendOptions): Promise<SendHandle> {
+    const message = checkMessage(input, this.controlCapabilities);
+    if (this._gate.busy) await this._gate.settled();
     if (this._state === "closed") throw new Error("Session is closed");
     if (this._draining) throw new Error("Session is draining — no new sends accepted");
     if (this._turnActive) {
@@ -513,11 +532,8 @@ export class AcpSession implements AgentSession {
     const timeoutSec = options?.timeoutSec ?? this.ctx.config?.timeoutSec;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
-    const prompt = message.content.map(part => {
-      if (part.type === "text") return part;
-      if (part.source.type !== "base64") throw new Error("Unsupported ACP image source");
-      return { type: "image", data: part.source.data, mimeType: part.source.mediaType };
-    });
+    const prompt = message.content.flatMap((part): Record<string, unknown>[] => part.type === "text" ? [{ type: "text", text: part.text }]
+      : part.source.type === "base64" ? [{ type: "image", data: part.source.data, mimeType: part.source.mediaType }] : []);
     const promptP = Promise.race([this.connection.prompt({ sessionId, prompt }), this.transportEnded.then(() => { throw new Error("ACP transport closed during prompt"); })])
       .then((res) => ({ ok: true as const, res }))
       .catch((err: unknown) => ({
@@ -608,9 +624,8 @@ export class AcpSession implements AgentSession {
     return this._goals.getGoal();
   }
 
-  async stopTask(_taskId: string): Promise<StopTaskResult> {
-    // ACP has no per-task stop control; capabilities.stopTask is false.
-    return { stopped: false };
+  stopTask(taskId: string): Promise<StopTaskResult> {
+    return stopTaskWith(this.controls, taskId);
   }
 
   async interrupt(): Promise<void> {
@@ -756,7 +771,7 @@ function mapTurnStatus(status: TurnResult["status"]): ExecutionStatus {
  * (spec §5.1).
  */
 export function runAcpExecute(deps: AcpSessionDeps, ctx: ExecutionContext): Promise<ExecutionResult> {
-  return observeExecution(ctx, { context: true, rates: false }, (context) => runAcpExecuteInner(deps, context));
+  return observeExecution(ctx, { context: true, rates: false }, (context) => withoutOutputSchema(deps.provider, context, (run) => runAcpExecuteInner(deps, run)));
 }
 
 async function runAcpExecuteInner(deps: AcpSessionDeps, ctx: ExecutionContext): Promise<ExecutionResult> {

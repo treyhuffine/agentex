@@ -1,4 +1,5 @@
 import { observeExecution } from "../../telemetry/integration.js";
+import { withoutOutputSchema } from "../../utils/output-schema.js";
 import * as path from "node:path";
 import type { ExecutionContext, ExecutionResult, StreamEvent } from "../../types.js";
 import { buildEnv, ensurePathInEnv } from "../../utils/env.js";
@@ -25,7 +26,7 @@ import { cleanupCursorSkills, prepareCursorSkills, refreshCursorSkills, type Cur
  */
 export function executeCursorProvider(ctx: ExecutionContext, sessionSkills?: CursorSkills | null): Promise<ExecutionResult> {
   return observeExecution(ctx, { context: false, rates: false }, (observed) =>
-    executeCursorProviderInner(observed, sessionSkills));
+    withoutOutputSchema("Cursor", observed, (run) => executeCursorProviderInner(run, sessionSkills)));
 }
 
 async function executeCursorProviderInner(

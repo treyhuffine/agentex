@@ -18,17 +18,19 @@ const registerHooks = resolve(here, "register-hooks.mjs");
 
 /** Heavy per-provider modules that must never load from a bare barrel import. */
 const HEAVY =
-  /providers\/[^/]+\/(session|execute|mcp|modes|plan-mode|usage-scanner|server|http-session|event-parse|attach)\.js$/;
+  /providers\/[^/]+\/(session|execute|mcp|modes|plan-mode|usage-scanner|server|http-session|event-parse|attach|controls|conversations)\.js$/;
 
 /** Budget: measured dist module count for a bare barrel import + ~10% headroom.
  *  Per spec §10.9 this may be tightened, never loosened, without editing the spec.
  *  51 at 0.0.26. 53 since 0.0.39: the antigravity provider adds the same light
  *  index + codec leaf pair every provider ships, and nothing heavier. 54 since
  *  0.0.40: the Claude and Codex transcript readers share `utils/jsonl-lines`,
- *  a dependency-free leaf that replaces `node:readline` (a builtin, uncounted). */
-// Native control-plane specification (docs/native-controls.md): seven small
-// contract/descriptor leaves are eager; native transports and SDKs stay lazy.
-const BARREL_DIST_BUDGET = 61;
+ *  a dependency-free leaf that replaces `node:readline` (a builtin, uncounted).
+ *  65 with native controls (docs/native-controls.md), about 20 KB in all: the
+ *  shared contract (control-plane, conversations, messages, utils/output-schema)
+ *  and one `capabilities` leaf for each of the seven providers that has some.
+ *  The code that does the work is in HEAVY and stays lazy. */
+const BARREL_DIST_BUDGET = 65;
 
 function isDenied(url: string): boolean {
   return (

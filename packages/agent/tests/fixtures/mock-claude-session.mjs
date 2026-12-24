@@ -109,7 +109,7 @@ rl.on("line", async (line) => {
     }
 
     if (subtype === "interrupt") {
-      emitResult("Interrupted.", { stop_reason: "interrupt" });
+      emitResult("", { subtype: "error_during_execution", result: undefined, is_error: true, stop_reason: null, terminal_reason: "aborted_streaming" });
       return;
     }
 

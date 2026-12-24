@@ -1,4 +1,5 @@
 import { observeExecution } from "../../telemetry/integration.js";
+import { withoutOutputSchema } from "../../utils/output-schema.js";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -35,7 +36,7 @@ function buildSessionPath(runId: string): string {
 }
 
 export function executePiProvider(ctx: ExecutionContext): Promise<ExecutionResult> {
-  return observeExecution(ctx, { context: false, rates: false }, executePiProviderInner);
+  return observeExecution(ctx, { context: false, rates: false }, (observed) => withoutOutputSchema("Pi", observed, executePiProviderInner));
 }
 
 async function executePiProviderInner(ctx: ExecutionContext): Promise<ExecutionResult> {

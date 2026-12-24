@@ -1,7 +1,7 @@
 import { normalizeTitle, throwIfTitleAborted, type NativeTitleOptions } from "../../titles.js";
-import { createSessionControls, type SessionControls, type ControlCapabilities, type ControlResult, type ConversationSnapshot, type ForkBoundary } from "../../control-plane.js";
-import { claudeControlCapabilities } from "./control-capabilities.js";
-import { discoverClaudeHistorySdk, runClaudeHistoryWorker, type ClaudeHistorySdk } from "./history-worker.js";
+import { ControlFailure, ControlGate, createSessionControls, nativeRefusal, stopTaskWith, type SessionControls, type ControlCapabilities } from "../../control-plane.js";
+import { checkMessage, type SessionMessage } from "../../messages.js";
+import { claudeControlCapabilities } from "./capabilities.js";
 import { readClaudeTitle } from "./titles.js";
 import { TelemetryStore } from "../../telemetry/store.js";
 import { ServiceTierObserver } from "../../utils/service-tier.js";
@@ -38,7 +38,7 @@ import { claudeTranscriptOps } from "./transcript.js";
 import { findBinary } from "../../utils/binary.js";
 import { buildEnv, ensurePathInEnv } from "../../utils/env.js";
 import { translateEndpoint } from "../../utils/endpoint.js";
-import { claudeEffortFlagValue } from "./effort.js";
+import { claudeEffortFlagValue, claudeEffortSettings } from "./effort.js";
 import { buildSkillsDir, cleanupSkillsDir } from "../../utils/skills.js";
 import { claudeFeatureArgs, cleanupMcpConfig, stageMcpConfig } from "./mcp.js";
 import { createToolNameTracker } from "../../utils/tool-names.js";
@@ -82,11 +82,6 @@ function parseJson(line: string): Record<string, unknown> | null {
 function str(obj: Record<string, unknown>, key: string): string {
   const v = obj[key];
   return typeof v === "string" ? v : "";
-}
-
-function stableJson(value: unknown): string | undefined {
-  return JSON.stringify(value, (_key, item: unknown) => item && typeof item === "object" && !Array.isArray(item)
-    ? Object.fromEntries(Object.entries(item as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) : item);
 }
 
 function obj(parent: Record<string, unknown>, key: string): Record<string, unknown> {
@@ -165,7 +160,6 @@ export async function createClaudeSession(ctx: SessionContext): Promise<AgentSes
 async function createClaudeSessionInner(ctx: SessionContext, serviceTierConfigPath: string | null = null): Promise<AgentSession> {
   const cwd = ctx.cwd ?? process.cwd();
   const config = ctx.config ?? {};
-  const historySdk = await discoverClaudeHistorySdk(ctx);
 
   // Resolve binary
   const resolved = await findBinary("claude", config.command);
@@ -256,7 +250,7 @@ async function createClaudeSessionInner(ctx: SessionContext, serviceTierConfigPa
     throw new Error("Failed to open stdio on Claude process");
   }
 
-  const session = new ClaudeSessionImpl(proc, { ...ctx, cwd }, skillsDir, mcpConfigPath, serviceTierConfigPath, historySdk);
+  const session = new ClaudeSessionImpl(proc, { ...ctx, cwd }, skillsDir, mcpConfigPath, serviceTierConfigPath);
 
   // Wire up AbortSignal to close the session
   if (ctx.signal) {
@@ -295,10 +289,12 @@ const CLAUDE_PROVIDER_TYPE = "claude";
  */
 const TERMINAL_COMMAND_STATES = new Set(["completed", "cancelled", "discarded", "refused"]);
 
+/** The CLI answered a control request with an error. */
+class ClaudeControlError extends Error {}
+
 export class ClaudeSessionImpl implements AgentSession {
   readonly controls: SessionControls;
-  private readonly _historyAbort = new AbortController();
-  private _historyBusy = false;
+  private readonly _gate = new ControlGate();
   private readonly speed: ServiceTierObserver;
   get serviceTier() { return this.speed.snapshot(); }
   private _state: SessionState = "idle";
@@ -461,57 +457,48 @@ export class ClaudeSessionImpl implements AgentSession {
     private readonly skillsDir: string | null,
     private readonly mcpConfigPath: string | null = null,
     private readonly serviceTierConfigPath: string | null = null,
-    private readonly historySdk: ClaudeHistorySdk | null = null,
   ) {
     this.speed = new ServiceTierObserver(ctx.config?.serviceTier);
     this.cwd = ctx.cwd ?? process.cwd();
-    const controlCapabilities: ControlCapabilities = {
-      ...claudeControlCapabilities,
-      fork: historySdk?.fork ? ["latest", "message"] : [],
-      snapshot: historySdk?.snapshot === true,
-      structuredOutput: ctx.config?.outputSchema !== undefined,
-    };
+    // `--resume` keeps the id, so it's known before Claude repeats it in the first turn.
+    if (!ctx.config?.extraArgs?.includes("--fork-session")) {
+      this._sessionId = str(ctx.sessionParams ?? {}, "sessionId") || str(ctx.sessionParams ?? {}, "session_id") || null;
+    }
+    const capabilities: ControlCapabilities = { ...claudeControlCapabilities };
     const control = async (subtype: string, fields: Record<string, unknown>) => {
       try { return await this.titleControl(subtype, fields, {}, 10_000); }
       catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        if (/unknown (?:method|subtype|request)|method not found|not supported|unrecognized request|unsupported subtype/i.test(reason)) {
-          if (subtype === "stop_task") controlCapabilities.stopTask = false;
-          if (subtype === "set_model") controlCapabilities.liveConfiguration = controlCapabilities.liveConfiguration.filter(key => key !== "model");
-          if (subtype === "apply_flag_settings") controlCapabilities.liveConfiguration = controlCapabilities.liveConfiguration.filter(key => key !== "effort");
-        }
-        throw error;
+        if (!(error instanceof ClaudeControlError)) throw error;
+        if (!/unknown (?:method|subtype|request)|(?:unsupported|unrecognized) (?:control )?(?:request|subtype)/i.test(error.message)) throw nativeRefusal(error.message);
+        // An older CLI. Stop offering what it doesn't have.
+        if (subtype === "stop_task") capabilities.stopTask = false;
+        else capabilities.liveConfiguration = capabilities.liveConfiguration.filter(key => key !== (subtype === "set_model" ? "model" : "effort"));
+        throw new ControlFailure({ status: "unsupported", reason: "This Claude Code version does not support that operation" });
       }
     };
-    this.controls = createSessionControls(this, controlCapabilities, {
-      fork: boundary => this.forkConversation(boundary),
-      snapshot: () => this.readConversationSnapshot(),
-      sendMessage: async (message, options) => {
-        if (message.outputSchema && stableJson(message.outputSchema) !== stableJson(ctx.config?.outputSchema)) return { status: "unsupported", reason: "Claude output schema is fixed at session startup; restart/resume to change it" };
-        return { status: "ok", value: await this.sendNativeContent(message.content.map(part => part.type === "text" ? { type: "text", text: part.text } : {
-          type: "image", source: part.source.type === "base64"
-            ? { type: "base64", data: part.source.data, media_type: part.source.mediaType }
-            : part.source.type === "url" ? { type: "url", url: part.source.url } : {},
-        }), options) };
-      },
+    this.controls = createSessionControls(this, capabilities, {
+      gate: this._gate,
       reconfigure: async changes => {
         let response: Record<string, unknown> = {};
         if (changes.effort !== undefined) {
-          if (!["low", "medium", "high", "xhigh", "max", "ultra", "ultracode"].includes(changes.effort)) return { status: "unsupported", reason: "This Claude effort level requires restart/resume" };
-          response = await control("apply_flag_settings", { settings: {
-            ...(["ultra", "ultracode"].includes(changes.effort) ? { ultracode: true } : { effortLevel: changes.effort }),
-            ...("model" in changes ? { model: changes.model ?? null } : {}),
-          } });
-        } else if ("model" in changes) response = await control("set_model", { model: changes.model });
-        if ("model" in changes) {
+          const effort = claudeEffortSettings(changes.effort);
+          if (!effort) return { status: "rejected", code: "invalid_input", reason: `Claude has no effort level ${changes.effort}` };
+          response = await control("apply_flag_settings", { settings: { ...effort, ...(changes.model !== undefined ? { model: changes.model } : {}) } });
+        } else response = await control("set_model", { model: changes.model });
+        if (changes.model !== undefined) {
           this.speed.reset();
           this.dispatchEvent({ type: "context_usage_invalidated", reason: "Model changed; waiting for a new context observation", ...this.telemetryBase(response, new Date().toISOString()) });
         }
         return { status: "ok", value: { applied: changes, mode: changes.effort !== undefined ? "next_turn" : "live" } };
       },
+      // The CLI accepts a stop with an empty answer, some versions even for a task they
+      // don't know. The task's own event says whether and how it ended.
       stopTask: async id => {
-        await control("stop_task", { task_id: id });
-        return { status: "ok", value: { accepted: true } };
+        try { await control("stop_task", { task_id: id }); return { status: "ok", value: { accepted: true } }; }
+        catch (error) {
+          if (error instanceof ControlFailure && error.result.status === "failed") return { status: "ok", value: { accepted: false } };
+          throw error;
+        }
       },
     });
     this.telemetry.setContextRefresh(async () => {
@@ -602,7 +589,6 @@ export class ClaudeSessionImpl implements AgentSession {
     });
 
     proc.on("exit", (code, signal) => {
-      this._historyAbort.abort();
       void this.cleanupServiceTier();
       if (this._state !== "closed") {
         this.telemetry.close();
@@ -615,7 +601,6 @@ export class ClaudeSessionImpl implements AgentSession {
     });
 
     proc.on("error", (err) => {
-      this._historyAbort.abort();
       void this.cleanupServiceTier();
       if (this._state !== "closed") {
         this.telemetry.close();
@@ -835,14 +820,15 @@ export class ClaudeSessionImpl implements AgentSession {
   // Public API
   // -------------------------------------------------------------------------
 
-  async send(message: string, options?: SendOptions): Promise<SendHandle> {
-    return this.sendNativeContent(message, options);
-  }
-
-  private async sendNativeContent(message: string | readonly Record<string, unknown>[], options?: SendOptions): Promise<SendHandle> {
+  async send(message: string | SessionMessage, options?: SendOptions): Promise<SendHandle> {
+    if (this._gate.busy) await this._gate.settled();
+    const content = typeof message === "string" ? message : checkMessage(message, this.controls.capabilities).content.map(part => {
+      if (part.type === "text") return { type: "text", text: part.text };
+      return { type: "image", source: part.source.type === "base64"
+        ? { type: "base64", data: part.source.data, media_type: part.source.mediaType } : part.source };
+    });
     if (this._state === "closed") throw new Error("Session is closed");
     if (this._draining) throw new Error("Session is draining — no new sends accepted");
-    if (this._historyBusy) throw new Error("Native conversation operation is in progress");
 
     // No guard on _state — Claude's CLI accepts user messages mid-turn and
     // queues them internally (drain via `cancel_async_message` if needed).
@@ -860,7 +846,7 @@ export class ClaudeSessionImpl implements AgentSession {
     const userMsg = ndjsonLine({
       type: "user",
       session_id: this._sessionId ?? "",
-      message: { role: "user", content: message },
+      message: { role: "user", content },
       parent_tool_use_id: null,
       uuid,
     });
@@ -886,48 +872,6 @@ export class ClaudeSessionImpl implements AgentSession {
     this.proc.stdin!.write(userMsg);
 
     return { uuid, result };
-  }
-
-  private async forkConversation(boundary: ForkBoundary): Promise<ControlResult<{ sessionId: string }>> {
-    if (!this._sessionId) return { status: "rejected", code: "invalid_boundary", reason: "Claude has not assigned a session id" };
-    if (!this.historySdk?.fork) return { status: "unsupported", reason: "Install the optional Claude Agent SDK with forkSession support" };
-    if (boundary.kind === "turn") return { status: "unsupported", reason: "Claude forks at message boundaries" };
-    if (this._historyBusy) return { status: "rejected", code: "busy", reason: "Native conversation operation is in progress" };
-    this._historyBusy = true;
-    try {
-      const result = await runClaudeHistoryWorker(this.historyContext(), this.historySdk.moduleUrl, "forkSession", this._sessionId, {
-        dir: this.cwd, ...(boundary.kind === "message" ? { upToMessageId: boundary.id } : {}),
-      }) as { sessionId?: unknown };
-      if (typeof result?.sessionId !== "string" || !result.sessionId || result.sessionId === this._sessionId) throw new Error("Native fork returned no distinct session id");
-      return { status: "ok", value: { sessionId: result.sessionId } };
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      if (/upToMessageId.*(?:no message|not found)|matches no message|invalid sessionId|session.*not (?:found|a UUID)|no messages/i.test(reason)) return { status: "rejected", code: "invalid_boundary", reason };
-      throw error;
-    } finally { this._historyBusy = false; }
-  }
-
-  private async readConversationSnapshot(): Promise<ControlResult<ConversationSnapshot>> {
-    if (!this._sessionId) return { status: "rejected", code: "invalid_boundary", reason: "Claude has not assigned a session id" };
-    if (!this.historySdk?.snapshot) return { status: "unsupported", reason: "Install the optional Claude Agent SDK with getSessionMessages support" };
-    if (this._historyBusy) return { status: "rejected", code: "busy", reason: "Native conversation operation is in progress" };
-    this._historyBusy = true;
-    try {
-      const result = await runClaudeHistoryWorker(this.historyContext(), this.historySdk.moduleUrl, "getSessionMessages", this._sessionId, { dir: this.cwd, includeSystemMessages: true });
-      if (!Array.isArray(result)) throw new Error("Native SDK returned invalid conversation history");
-      // The SDK also returns [] for an absent/invalid session. It cannot prove
-      // that this live session has an authoritative empty persisted history.
-      if (!result.length) return { status: "failed", code: "history_unavailable", reason: "The native SDK returned no persisted conversation messages", mayHaveApplied: false };
-      const entries = result.map(message => {
-        if (!message || typeof message !== "object" || typeof message.uuid !== "string") throw new Error("Native SDK history contains a message without an id");
-        return { id: message.uuid as string, kind: "message" as const, native: message as unknown };
-      });
-      return { status: "ok", value: { sessionId: this._sessionId, native: result, entries, complete: true } };
-    } finally { this._historyBusy = false; }
-  }
-
-  private historyContext(): SessionContext {
-    return { ...this.ctx, signal: this.ctx.signal ? AbortSignal.any([this.ctx.signal, this._historyAbort.signal]) : this._historyAbort.signal };
   }
 
   /**
@@ -1021,36 +965,8 @@ export class ClaudeSessionImpl implements AgentSession {
     }
   }
 
-  async stopTask(taskId: string): Promise<StopTaskResult> {
-    if (this._state === "closed") return { stopped: false };
-
-    const requestId = randomUUID();
-    const responsePromise = new Promise<Record<string, unknown>>((resolve, reject) => {
-      this._pendingControlResponses.set(requestId, { resolve, reject });
-    });
-
-    const stopMsg = ndjsonLine({
-      type: "control_request",
-      request_id: requestId,
-      request: {
-        subtype: "stop_task",
-        task_id: taskId,
-      },
-    });
-
-    this.proc.stdin!.write(stopMsg);
-
-    try {
-      // The CLI acknowledges a stop with an EMPTY success control_response (no
-      // payload), so success alone means "accepted". An unknown / already-ended
-      // task_id — or a CLI build without `stop_task` — comes back as an error
-      // control_response, which rejects here. Either way we settle to a boolean;
-      // the task's terminal status arrives later as a task_updated/notification.
-      await responsePromise;
-      return { stopped: true };
-    } catch {
-      return { stopped: false };
-    }
+  stopTask(taskId: string): Promise<StopTaskResult> {
+    return stopTaskWith(this.controls, taskId);
   }
 
   setGoal(objective: string, options?: GoalOptions): Promise<SetGoalResult> {
@@ -1140,7 +1056,6 @@ export class ClaudeSessionImpl implements AgentSession {
   }
 
   private async closeTransport(): Promise<void> {
-    this._historyAbort.abort();
     this.telemetry.close();
     this._state = "closed";
     // Anything still waiting has no turn left to settle it. Without this a
@@ -1416,7 +1331,7 @@ export class ClaudeSessionImpl implements AgentSession {
     const subtype = str(response, "subtype");
     if (subtype === "error") {
       const errMsg = str(response, "error") || "control_response error";
-      pending.reject(new Error(errMsg));
+      pending.reject(new ClaudeControlError(errMsg));
       return;
     }
     pending.resolve(obj(response, "response"));
@@ -1622,7 +1537,9 @@ export class ClaudeSessionImpl implements AgentSession {
     let status: TurnResult["status"] = "completed";
     const authClassification = classifyClaudeAuthFromResult(msg);
 
-    if (stopReason && /^(?:interrupt(?:ed)?|abort(?:ed)?|user_interrupt)$/.test(stopReason)) {
+    // An interrupted turn arrives as an error that says why: "aborted_streaming" or "aborted_tools".
+    const interrupted = str(msg, "terminal_reason").startsWith("aborted");
+    if (interrupted) {
       errorCode = "aborted";
       status = "aborted";
     } else if (subtype === "error_max_turns" || stopReason === "max_turns") {
@@ -1640,6 +1557,7 @@ export class ClaudeSessionImpl implements AgentSession {
     }
 
     const errorMessage = (() => {
+      if (interrupted) return "Turn was interrupted";
       if (authClassification) {
         return summary
           ? `${summary} (run \`${CLAUDE_LOGIN_COMMAND}\`)`

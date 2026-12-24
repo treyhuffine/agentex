@@ -1,99 +1,117 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { PiSession } from "../../../src/providers/pi/session.js";
 import type { ChildProcess } from "node:child_process";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { getProvider, providerConversations } from "../../../src/index.js";
+import { PiSession } from "../../../src/providers/pi/session.js";
 
-function fixture() {
-  const writes: Record<string, unknown>[] = [];
-  const session = new PiSession({});
-  const internal = session as unknown as { proc: ChildProcess; _sessionPath: string; handleLine(line: string): void };
-  internal.proc = { stdin: { write: (line: string) => { writes.push(JSON.parse(line)); return true; }, destroyed: false }, kill: () => true, killed: false } as unknown as ChildProcess;
-  internal._sessionPath = "/tmp/source-pi-session.jsonl";
-  return { session, writes, ack(data: Record<string, unknown> = {}, success = true, error?: string) {
-    const command = writes.at(-1)!;
-    internal.handleLine(JSON.stringify({ id: command.id, type: "response", command: command.type, success, data, error }));
-  } };
+const command = resolve(import.meta.dirname, "../../fixtures/mock-pi-rpc.mjs");
+const conversations = providerConversations(getProvider("pi"));
+const temporary: string[] = [];
+afterEach(async () => { await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true }))); });
+
+const entry = (id: string, parentId: string | null, role: string, content: unknown = id) => ({ type: "message", id, parentId, message: { role, content } });
+async function saved(entries: object[] = [
+  entry("u1", null, "user"), entry("a1", "u1", "assistant"),
+  { type: "model_change", id: "x1", parentId: "a1" },
+  // A branch the person left, then the one they continued.
+  entry("u2-old", "x1", "user"), entry("a2-old", "u2-old", "assistant"),
+  entry("u2", "x1", "user", [{ type: "text", text: "second" }, { type: "image", data: "" }]), entry("a2", "u2", "assistant"), entry("t2", "a2", "toolResult"),
+]) {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "agentex-pi-controls-")));
+  temporary.push(dir);
+  const file = join(dir, "original.jsonl"), log = join(dir, "log.jsonl");
+  const content = [{ type: "session", version: 3, id: "s", cwd: dir }, ...entries].map((line) => JSON.stringify(line)).join("\n") + "\n";
+  await writeFile(file, content);
+  const context = (MOCK_PI = "") => ({ env: { MOCK_PI, MOCK_PI_LOG: log }, config: { command } });
+  return { dir, file, content, context, sent: async () => (await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>) };
 }
-const tick = () => new Promise<void>(resolve => queueMicrotask(resolve));
-afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
-describe("Pi native control plane", () => {
-  it("reads native history and exposes native fork entry identities", async () => {
-    const { session, writes, ack } = fixture();
-    const snapshot = session.controls.snapshot();
-    expect(writes.at(-1)?.type).toBe("get_messages");
-    ack({ messages: [{ role: "user", content: [{ type: "text", text: "original" }] }] });
-    await tick();
-    expect(writes.at(-1)?.type).toBe("get_fork_messages");
-    ack({ messages: [{ entryId: "native-entry", text: "original" }] });
-    const result = await snapshot;
-    expect(result.status).toBe("ok");
-    if (result.status === "ok") expect(result.value).toMatchObject({ complete: true, sessionId: session.sessionId, entries: [{ id: "native-entry", kind: "message" }] });
+describe("Pi conversations", () => {
+  it("reads the branch in use, without starting Pi", async () => {
+    const { file } = await saved();
+    expect(await conversations.read(file, { config: { command: "/no/such/pi" } })).toMatchObject({ status: "ok", value: { sessionId: file, complete: true, turns: [
+      { id: "u1", prompt: "u1", messageIds: ["u1", "a1"] }, { id: "u2", prompt: "second", messageIds: ["u2", "a2", "t2"] },
+    ] } });
+  });
+
+  it("reads past a line that is still being written, and says what isn't a conversation", async () => {
+    const { dir, file, content } = await saved();
+    await writeFile(file, `${content}{"type":"message","id":"u3","par`);
+    expect(await conversations.read(file)).toMatchObject({ status: "ok", value: { turns: [{ id: "u1" }, { id: "u2" }] } });
+    expect(await conversations.read(join(dir, "missing.jsonl"))).toMatchObject({ status: "rejected", code: "not_found" });
+    await writeFile(file, '{"hello":"world"}\n');
+    expect(await conversations.read(file)).toMatchObject({ status: "rejected", code: "not_found" });
+    await writeFile(file, '{"type":"session","id":"s"}\n{"type":"message","message":{"role":"user","content":"x"}}\n');
+    expect(await conversations.read(file)).toMatchObject({ status: "unsupported", reason: expect.stringContaining("old Pi format") });
+  });
+
+  it("copies a whole conversation, or stops before a message, beside the original", async () => {
+    const whole = await saved();
+    const forked = { status: "ok", value: { sessionId: join(whole.dir, "forked.jsonl") } };
+    expect(await conversations.fork(whole.file, { kind: "latest" }, whole.context())).toEqual(forked);
+    expect(await conversations.fork(whole.file, { kind: "after_turn", turnId: "u2" }, whole.context())).toEqual(forked);
+    expect(await whole.sent()).toEqual(Array(2).fill([{ args: ["--mode", "rpc", "--fork", whole.file, "--session-dir", whole.dir], cwd: whole.dir }, { type: "get_state" }]).flat());
+    const part = await saved();
+    expect(await conversations.fork(part.file, { kind: "after_turn", turnId: "u1" }, part.context())).toMatchObject({ status: "ok" });
+    expect(await part.sent()).toEqual([{ args: ["--mode", "rpc", "--session", part.file, "--session-dir", part.dir], cwd: part.dir }, { type: "fork", entryId: "u2" }, { type: "get_state" }]);
+    expect(await readFile(part.file, "utf8")).toBe(part.content);
+  });
+
+  it("starts nothing for a turn it can't fork at", async () => {
+    const { file, context, sent } = await saved();
+    expect(await conversations.fork(file, { kind: "after_turn", turnId: "u2-old" }, context())).toMatchObject({ status: "rejected", code: "invalid_boundary" });
+    expect(await conversations.fork(file, { kind: "before_turn", turnId: "u1" }, context())).toMatchObject({ status: "rejected", code: "invalid_boundary" });
+    await expect(sent()).rejects.toThrow("ENOENT");
+  });
+
+  it("never reports a fork Pi didn't save", async () => {
+    const { file, context } = await saved();
+    const fork = (mode: string, signal?: AbortSignal) => conversations.fork(file, { kind: "before_turn", turnId: "u2" }, { ...context(mode), signal });
+    expect(await fork("cancel")).toMatchObject({ status: "failed", reason: expect.stringContaining("extension"), mayHaveApplied: false });
+    expect(await fork("unwritten")).toMatchObject({ status: "rejected", code: "invalid_boundary" });
+    expect(await fork("old")).toMatchObject({ status: "unsupported" });
+    expect(await fork("hang", AbortSignal.timeout(300))).toMatchObject({ status: "failed", reason: "Aborted" });
+  });
+});
+
+describe("Pi live controls", () => {
+  function live() {
+    const writes: Record<string, unknown>[] = [];
+    const session = new PiSession({});
+    const internal = session as unknown as { proc: ChildProcess; handleLine(line: string): void };
+    internal.proc = { stdin: { write: (line: string) => { writes.push(JSON.parse(line)); return true; }, destroyed: false }, kill: () => true, killed: false } as unknown as ChildProcess;
+    return { session, writes, feed: (event: object) => internal.handleLine(JSON.stringify(event)) };
+  }
+
+  it("sends images, and fails the turn at once when Pi refuses the prompt", async () => {
+    const { session, writes, feed } = live();
+    const { uuid, result } = await session.send({ content: [{ type: "text", text: "look" }, { type: "image", source: { type: "base64", data: "AAAA", mediaType: "image/png" } }] });
+    expect(writes[0]).toEqual({ id: uuid, type: "prompt", message: "look", images: [{ type: "image", data: "AAAA", mimeType: "image/png" }] });
+    feed({ id: "another", type: "response", command: "prompt", success: false, error: "not ours" });
+    feed({ id: uuid, type: "response", command: "prompt", success: false, error: "No model selected" });
+    expect(await result).toMatchObject({ status: "failed", errorMessage: "No model selected" });
+    const next = await session.send("again");
+    feed({ id: next.uuid, type: "response", command: "prompt", success: true });
+    feed({ type: "agent_end", messages: [] });
+    expect((await next.result).status).toBe("completed");
     await session.close();
   });
 
-  it("forks through a separate native worker and leaves the original session untouched", async () => {
-    const { session, writes } = fixture();
-    const commands: Record<string, unknown>[] = [];
-    const killed = vi.fn();
-    vi.spyOn(PiSession.prototype, "connect").mockImplementation(async function () {
-      const worker = this as unknown as { proc: ChildProcess; handleLine(line: string): void };
-      worker.proc = { stdin: { destroyed: false, write: (line: string) => {
-        const command = JSON.parse(line);
-        commands.push(command);
-        queueMicrotask(() => worker.handleLine(JSON.stringify({ type: "response", id: command.id, command: command.type, success: true, data: command.type === "fork" ? { cancelled: false } : { sessionFile: "/tmp/native-fork.jsonl" } })));
-        return true;
-      } }, killed: false, kill: killed } as unknown as ChildProcess;
-    });
-    expect(await session.controls.fork({ kind: "before_message", id: "entry-native" })).toEqual({ status: "ok", value: { sessionId: "/tmp/native-fork.jsonl" } });
-    expect(commands.map(command => command.type)).toEqual(["fork", "get_state"]);
-    expect(commands[0]?.entryId).toBe("entry-native");
+  it("leaves model and thinking to restartSession(), since Pi would change the person's defaults", async () => {
+    const { session, writes } = live();
+    expect(await session.controls.reconfigure({ model: "anthropic/x" })).toMatchObject({ status: "unsupported", reason: expect.stringContaining("restartSession()") });
+    expect(await session.controls.reconfigure({ thinking: "high" })).toMatchObject({ status: "unsupported" });
+    expect(await session.controls.steer("change", "turn")).toMatchObject({ status: "unsupported" });
     expect(writes).toEqual([]);
-    expect(session.sessionId).toBe("/tmp/source-pi-session.jsonl");
-    expect(killed).toHaveBeenCalledTimes(1);
     await session.close();
   });
 
-  it("preserves native images and handles a rejected prompt without hanging", async () => {
-    const { session, writes, ack } = fixture();
-    const sent = await session.controls.sendMessage({ content: [{ type: "text", text: "look" }, { type: "image", source: { type: "base64", data: "AAAA", mediaType: "image/png" } }] });
-    expect(writes.at(-1)).toMatchObject({ type: "prompt", message: "look", images: [{ type: "image", data: "AAAA", mimeType: "image/png" }] });
-    expect(sent.status).toBe("ok");
-    ack({}, false, "Image rejected by native model");
-    if (sent.status === "ok") expect(await sent.value.result).toMatchObject({ status: "failed", errorMessage: "Image rejected by native model" });
+  it("settles a turn that is open when the session closes", async () => {
+    const { session } = live();
+    const { result } = await session.send("long");
     await session.close();
-  });
-
-  it("acknowledges model/thinking changes and reports native readback", async () => {
-    const { session, writes, ack } = fixture();
-    const change = session.controls.reconfigure({ model: "anthropic/sonnet", thinking: "high" });
-    expect(writes.at(-1)).toMatchObject({ type: "set_model", provider: "anthropic", modelId: "sonnet" });
-    ack(); await tick();
-    expect(writes.at(-1)).toMatchObject({ type: "set_thinking_level", level: "high" });
-    ack(); await tick();
-    expect(writes.at(-1)?.type).toBe("get_state");
-    ack({ model: { provider: "anthropic", id: "sonnet" }, thinkingLevel: "medium" });
-    expect(await change).toEqual({ status: "ok", value: { mode: "live", applied: { model: "anthropic/sonnet", thinking: "medium" } } });
-    await session.close();
-  });
-
-  it("returns unsupported for an old native command and bounds a hung command", async () => {
-    const { session, ack } = fixture();
-    const old = session.controls.snapshot();
-    ack({}, false, "Unknown command: get_messages");
-    expect((await old).status).toBe("unsupported");
-    vi.useFakeTimers();
-    const hung = session.controls.snapshot();
-    await vi.advanceTimersByTimeAsync(10_001);
-    expect(await hung).toMatchObject({ status: "failed", mayHaveApplied: false });
-    await session.close();
-  });
-
-  it("settles pending native controls on transport closure and refuses unsupported semantics", async () => {
-    const { session } = fixture();
-    const pending = session.controls.snapshot();
-    await session.close();
-    expect((await pending).status).toBe("failed");
-    expect((await session.controls.steer({ content: [{ type: "text", text: "change" }] }, "old-turn")).status).toBe("unsupported");
-    expect((await session.controls.revert({ kind: "before_message", id: "entry" })).status).toBe("unsupported");
+    expect((await result).status).not.toBe("completed");
   });
 });

@@ -1,4 +1,5 @@
-import { PI_CONTROLS } from "./controls.js";
+import { piControlCapabilities, piConversationCapabilities } from "./capabilities.js";
+import { createConversations } from "../../conversations.js";
 import type { ProviderModule, SessionContext, AgentSession } from "../../types.js";
 import { piSessionCodec } from "./codec.js";
 import { resolveAuthForProvider } from "../../utils/auth.js";
@@ -7,7 +8,8 @@ import { EMULATED_GOAL_CAPABILITY } from "../../goals/index.js";
 export const piProvider: ProviderModule = {
   type: "pi",
   capabilities: {
-    controlPlane: PI_CONTROLS,
+    controlPlane: piControlCapabilities,
+    conversations: piConversationCapabilities,
     sessions: true,
     resume: true,
     modelDiscovery: false,
@@ -34,4 +36,5 @@ export const piProvider: ProviderModule = {
     (await import("./session.js")).createPiSession(ctx),
   resolveAuth: (ctx) => resolveAuthForProvider("pi", ctx),
   sessionCodec: piSessionCodec,
+  conversations: createConversations(piConversationCapabilities, async () => (await import("./conversations.js")).piConversations),
 };

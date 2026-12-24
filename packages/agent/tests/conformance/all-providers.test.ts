@@ -21,11 +21,13 @@ function httpPeer(env: Record<string, string>) {
       } }));
       if (path.endsWith("/message") && init.method === "POST") {
         if (scenario === "crash") throw new TypeError("simulated transport failure");
-        if (scenario === "slow" || scenario === "hang") await new Promise<void>((_resolveWait, reject) => {
-          const interrupted = () => reject(new DOMException("The operation was aborted", "AbortError"));
-          pending.add(interrupted);
-          init.signal?.addEventListener("abort", interrupted, { once: true });
-        });
+        if (scenario === "slow" || scenario === "hang") {
+          await new Promise<void>((interrupted, reject) => {
+            pending.add(interrupted);
+            init.signal?.addEventListener("abort", () => reject(new DOMException("The operation was aborted", "AbortError")), { once: true });
+          });
+          return Response.json({ info: { id: "msg-1", role: "assistant", error: { name: "MessageAbortedError", data: { message: "Aborted" } } }, parts: [] });
+        }
         if (scenario === "approval" || scenario === "question") {
           while (!answered) await new Promise(resolveWait => setTimeout(resolveWait, 5));
         }
@@ -51,7 +53,8 @@ vi.mock("../../src/providers/opencode/server.js", () => ({ acquireOpenCodeServer
 vi.mock("../../src/providers/opencode/v2.js", async original => ({ ...(await original<object>()), isOpenCodeV2Binary: async () => false }));
 
 import { getProvider, listProviders } from "../../src/registry.js";
-import { sessionControls, UNSUPPORTED_CONTROLS } from "../../src/control-plane.js";
+import { UNSUPPORTED_CONTROLS } from "../../src/control-plane.js";
+import { providerConversations } from "../../src/conversations.js";
 const command = resolve(import.meta.dirname, "../fixtures/control-contract-harness.mjs");
 const sessions = ["claude", "codex", "gemini", "copilot", "pi", "cursor", "opencode", "antigravity"];
 for (const name of sessions) {
@@ -74,7 +77,12 @@ describe("registry-wide control contract", () => {
     expect(listProviders().sort()).toEqual([...sessions, "process", "openclaw"].sort());
     for (const name of listProviders()) {
       const provider = getProvider(name);
-      expect(provider.capabilities.controlPlane, name).toBeDefined();
+      const { controlPlane, conversations } = provider.capabilities;
+      expect(controlPlane, name).toBeDefined();
+      // The older top-level flags say the same thing.
+      expect({ resume: provider.capabilities.resume ?? false, stopTask: provider.capabilities.stopTask }, name)
+        .toEqual({ resume: controlPlane!.resume, stopTask: controlPlane!.stopTask });
+      expect(Boolean(provider.conversations), name).toBe(Boolean(conversations));
       if (!sessions.includes(name)) {
         expect(provider.capabilities.sessions).toBe(false);
         expect(provider.createSession).toBeUndefined();
@@ -82,11 +90,24 @@ describe("registry-wide control contract", () => {
       }
     }
   });
-  it("retains a typed fallback for third-party sessions predating controls", async () => {
-    const legacy = { state: "idle", send: vi.fn() } as unknown as import("../../src/types.js").AgentSession;
-    const controls = sessionControls(legacy);
-    expect((await controls.fork({ kind: "latest" })).status).toBe("unsupported");
-    expect((await controls.steer({ content: [{ type: "text", text: "x" }] }, "turn")).status).toBe("unsupported");
-    expect(legacy.send).not.toHaveBeenCalled();
+  it("answers unsupported for providers that keep no conversations", async () => {
+    const without = listProviders().filter((name) => !getProvider(name).conversations);
+    expect(without.sort()).toEqual(["antigravity", "copilot", "cursor", "gemini", "openclaw", "process"]);
+    for (const name of without) {
+      expect(await providerConversations(getProvider(name)).read("id"), name).toMatchObject({ status: "unsupported" });
+      expect(await providerConversations(getProvider(name)).fork("id", { kind: "latest" }), name).toMatchObject({ status: "unsupported" });
+    }
+  });
+
+  it("refuses an output schema up front wherever nothing would honor it", async () => {
+    const outputSchema = { type: "object" };
+    const without = listProviders().filter((name) => !getProvider(name).capabilities.controlPlane!.structuredOutput);
+    expect(without.sort()).toEqual(["copilot", "cursor", "gemini", "openclaw", "pi", "process"]);
+    for (const name of [...without, "opencode"]) {
+      const provider = getProvider(name);
+      expect(await provider.execute({ prompt: "x", config: { command, outputSchema } }), name)
+        .toMatchObject({ status: "failed", errorCode: "unsupported_configuration", errorMessage: expect.stringContaining("output schemas") });
+      if (provider.createSession && name !== "opencode") await expect(provider.createSession({ config: { command, outputSchema } }), name).rejects.toThrow("output schemas");
+    }
   });
 });

@@ -2387,7 +2387,7 @@ describe("CodexSession — usage", () => {
 });
 
 describe("CodexSession — collaboration mode", () => {
-  it("resolves modeId via collaborationMode/list and passes collaborationMode to thread/start", async () => {
+  it("resolves modeId via collaborationMode/list and starts the first turn in it", async () => {
     const { proc, writes } = makeRpcProc({
       initialize: () => ({}),
       "collaborationMode/list": () => ({
@@ -2396,14 +2396,18 @@ describe("CodexSession — collaboration mode", () => {
           { name: "Plan", mode: "plan", developer_instructions: "Investigate only." },
         ],
       }),
-      "thread/start": () => ({ thread: { id: "thr_mode" } }),
+      "thread/start": () => ({ thread: { id: "thr_mode" }, model: "gpt-5.4" }),
+      "turn/start": () => ({ turn: { id: "turn_mode" } }),
     });
     const session = new CodexSessionImpl(proc, { config: { modeId: "plan" } }, "/tmp", null, null);
     await session.handshake();
 
-    expect(paramsFor(writes, "thread/start")["collaborationMode"]).toEqual({
+    // Codex ignores a mode on thread/start. It needs the turn's model with it.
+    expect(paramsFor(writes, "thread/start")["collaborationMode"]).toBeUndefined();
+    await session.send("look around");
+    expect(paramsFor(writes, "turn/start")["collaborationMode"]).toEqual({
       mode: "plan",
-      settings: { developer_instructions: "Investigate only." },
+      settings: { model: "gpt-5.4", reasoning_effort: null, developer_instructions: "Investigate only." },
     });
     expect(session.sessionId).toBe("thr_mode");
   });

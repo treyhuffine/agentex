@@ -17,6 +17,8 @@ import type {
   StreamEvent,
   TurnResult,
 } from "../types.js";
+import { createSessionControls, stopTaskWith, UNSUPPORTED_CONTROLS, type SessionControls } from "../control-plane.js";
+import { checkMessage, messageText, type SessionMessage } from "../messages.js";
 import { GoalController, EMULATED_GOAL_CAPABILITY } from "../goals/index.js";
 import { uuidv7 } from "../utils/uuid.js";
 
@@ -25,7 +27,7 @@ export interface ExecBackedSessionOptions {
   execute(ctx: ExecutionContext): Promise<ExecutionResult>;
   sessionCodec: SessionCodec;
   ctx: SessionContext;
-  capabilities?: Pick<ProviderCapabilities, "goals">;
+  capabilities?: Pick<ProviderCapabilities, "goals" | "controlPlane">;
   /** Runs once, after close() has let an in-flight turn settle: release what the session holds. */
   onClose?: () => Promise<void>;
 }
@@ -34,6 +36,7 @@ function turnResult(result: ExecutionResult): TurnResult {
   return {
     summary: result.summary,
     ...(result.usage ? { usage: result.usage } : {}),
+    ...(result.structuredOutput !== undefined ? { structuredOutput: result.structuredOutput } : {}),
     costUsd: result.costUsd,
     status: result.status === "blocked" ? "failed" : result.status,
     errorCode: result.errorCode,
@@ -46,6 +49,7 @@ export function createExecBackedSession(options: ExecBackedSessionOptions): Agen
 }
 
 class ExecBackedSession implements AgentSession {
+  readonly controls: SessionControls;
   private _state: SessionState = "idle";
   private params: Record<string, unknown> | null;
   private active: AbortController | null = null;
@@ -56,6 +60,8 @@ class ExecBackedSession implements AgentSession {
 
   constructor(private readonly options: ExecBackedSessionOptions) {
     this.params = options.sessionCodec.deserialize(options.ctx.sessionParams ?? null);
+    // Each turn is its own run, which takes text only.
+    this.controls = createSessionControls(this, { ...(options.capabilities?.controlPlane ?? UNSUPPORTED_CONTROLS), imageSources: [] });
     this.goals = new GoalController({
       providerType: options.providerType,
       capability: options.capabilities?.goals ?? EMULATED_GOAL_CAPABILITY,
@@ -77,7 +83,8 @@ class ExecBackedSession implements AgentSession {
     return this._state;
   }
 
-  async send(message: string, sendOptions?: SendOptions): Promise<SendHandle> {
+  async send(input: string | SessionMessage, sendOptions?: SendOptions): Promise<SendHandle> {
+    const message = checkMessage(input, this.controls.capabilities);
     if (this._state === "closed") throw new Error("Session is closed");
     if (this.draining) throw new Error("Session is draining");
     if (this.inFlight) throw new Error(`${this.options.providerType} session is busy`);
@@ -88,7 +95,7 @@ class ExecBackedSession implements AgentSession {
     return { uuid, result };
   }
 
-  private async run(message: string, sendOptions?: SendOptions): Promise<TurnResult> {
+  private async run(message: SessionMessage, sendOptions?: SendOptions): Promise<TurnResult> {
     this._state = "thinking";
     const controller = new AbortController();
     this.active = controller;
@@ -96,12 +103,13 @@ class ExecBackedSession implements AgentSession {
     sendOptions?.signal?.addEventListener("abort", onAbort, { once: true });
     try {
       const result = await this.options.execute({
-        prompt: message,
+        prompt: messageText(message),
         cwd: this.options.ctx.cwd,
         env: this.options.ctx.env,
         config: {
           ...this.options.ctx.config,
           ...(sendOptions?.timeoutSec !== undefined ? { timeoutSec: sendOptions.timeoutSec } : {}),
+          ...(message.outputSchema ? { outputSchema: message.outputSchema } : {}),
         },
         sessionParams: this.params,
         signal: controller.signal,
@@ -138,8 +146,8 @@ class ExecBackedSession implements AgentSession {
     return { cancelled: false };
   }
 
-  async stopTask(_taskId: string): Promise<StopTaskResult> {
-    return { stopped: false };
+  stopTask(taskId: string): Promise<StopTaskResult> {
+    return stopTaskWith(this.controls, taskId);
   }
 
   setGoal(objective: string, goalOptions?: GoalOptions): Promise<SetGoalResult> {

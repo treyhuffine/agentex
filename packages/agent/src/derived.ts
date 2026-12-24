@@ -10,6 +10,7 @@ import type {
   SessionAttachment,
   SessionRecord,
 } from "./types.js";
+import type { ConversationContext } from "./conversations.js";
 import type { SavedHistorySession } from "./history/types.js";
 import { getProvider, registerProvider } from "./registry.js";
 import { acpProvider } from "./providers/acp/index.js";
@@ -214,6 +215,18 @@ export function defineDerivedProvider(cfg: DerivedProviderConfig): ProviderModul
       completeOAuth: (flowId, code, ctx) => manager.completeOAuth(flowId, code, runtime(ctx)),
       canDisconnect: (providerId, ctx) => manager.canDisconnect(providerId, runtime(ctx)),
       disconnect: (providerId, ctx) => manager.disconnect(providerId, runtime(ctx)),
+    };
+  }
+  if (base.conversations) {
+    const conversations = base.conversations;
+    const overlay = (ctx?: ConversationContext): ConversationContext => ({
+      ...ctx,
+      env: overlayEnv(ctx?.env),
+      config: overlayConfig(ctx?.config),
+    });
+    derived.conversations = {
+      read: (sessionId, ctx) => conversations.read(sessionId, overlay(ctx)),
+      fork: (sessionId, point, ctx) => conversations.fork(sessionId, point, overlay(ctx)),
     };
   }
   if (base.savedHistory) {

@@ -4,7 +4,8 @@ import { claudeSessionCodec } from "./codec.js";
 import { buildEnv, ensurePathInEnv } from "../../utils/env.js";
 import { claudeTranscriptOps } from "./transcript.js";
 import { claudeGoalCapability } from "./goal-capability.js";
-import { claudeControlCapabilities } from "./control-capabilities.js";
+import { createConversations } from "../../conversations.js";
+import { claudeControlCapabilities, claudeConversationCapabilities } from "./capabilities.js";
 
 async function checkQuota(ctx: QuotaContext): Promise<QuotaStatus> {
   const env = buildEnv(ctx.env);
@@ -21,6 +22,7 @@ export const claudeProvider: ProviderModule = {
   type: "claude",
   capabilities: {
     controlPlane: claudeControlCapabilities,
+    conversations: claudeConversationCapabilities,
     sessionTitleRead: true,
     sessionTitleWrite: true,
     nativeTitleGeneration: true,
@@ -73,6 +75,7 @@ export const claudeProvider: ProviderModule = {
   readRateLimits: (ctx) => import("../../telemetry/rate-limit-read.js").then((m) => m.readNativeRateLimits("claude", ctx)),
   checkQuota,
   transcript: claudeTranscriptOps,
+  conversations: createConversations(claudeConversationCapabilities, async () => (await import("./conversations.js")).claudeConversations),
   attachSession: async (record, opts) =>
     (await import("./attach.js")).attachClaudeSession(record, opts),
   attachHistory: async (record, opts) => {

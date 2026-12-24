@@ -1,11 +1,10 @@
 # Claude provider and the official Agent SDK
 
-Agentex retains one `claude` provider. Its live transport continues to drive the
-selected, unmodified Claude Code binary over stream-json. The optional official
-`@anthropic-ai/claude-agent-sdk` supplies standalone `forkSession` and
-`getSessionMessages` operations inside a bounded worker. This adds native history
-operations without replacing the existing send, approval, lifecycle, and cleanup
-implementation.
+Agentex has one `claude` provider. Its live transport drives the selected,
+unmodified Claude Code binary over stream-json. The optional official
+`@anthropic-ai/claude-agent-sdk` supplies only `getSessionMessages` and
+`forkSession`, for reading and forking saved conversations
+([native controls](native-controls.md)). Each runs in a short-lived child process.
 
 The SDK is a legitimate internal implementation option: it runs Claude Code's
 binary and agent loop, rather than implementing a separate model/tool loop.
@@ -45,32 +44,29 @@ Streaming input can coalesce messages sent during tool execution into the same
 response, or start another turn if the current one finishes first.
 [Streaming-input semantics](https://code.claude.com/docs/en/agent-sdk/streaming-vs-single-mode).
 
-## Choice in this change
+## Why only history uses the SDK
 
-A full live transport migration would replace already-tested queue attribution,
-background resume handling, callbacks, telemetry, and teardown simultaneously.
-This change needs only two SDK-only history functions. The smaller integration
-keeps those established contracts while gaining the official native history
-implementation. The SDK remains an optional peer; missing exports or a failed
-probe remove the corresponding runtime capabilities. Workers use per-session
-environment and cwd, have a deadline and output cap, and do not launch the SDK's
-bundled binary or run inference.
+Moving the live transport would replace queue attribution, background resume
+turns, callbacks, telemetry and teardown at once, all of which are already
+tested. Reading and forking need two SDK functions that Claude Code has no
+command for. [Issue #27](https://github.com/treyhuffine/agentex/issues/27)
+tracks a full comparison.
 
-Snapshots contain the SDK's active conversation chain, including system records.
-No `limit` or `offset` is supplied. An empty SDK result is reported as unavailable
-because that API also returns an empty array for a missing session. Fork uses
-`upToMessageId` inclusively; the SDK owns validation and native history format.
-Claude conversation revert and correlated expected-turn steering remain explicitly
-unsupported by this transport.
-Native model changes report `mode: "live"`; effort changes report
-`mode: "next_turn"`. A runtime that rejects an unknown setter loses that setter
-from its session capability report.
+- The SDK is an optional peer dependency. Without it, reading and forking answer
+  `unsupported`, `probeCapabilities()` says what to install, and chat is unaffected.
+- Its history functions read the process environment, so each call runs in a child
+  with that conversation's own environment and folder. A host with several accounts
+  can't mix them. The child has a deadline and a size limit, and never starts
+  Claude or runs the model.
+- `getSessionMessages` returns the conversation since the last compaction, and an
+  empty list for one it can't find. Agentex reports the first as `complete: false`
+  and the second as `not_found`.
+- `forkSession` stops after a message (`upToMessageId`), so forking at a turn means
+  the last message of that turn.
 
-Verified locally without inference: installed Claude Code 2.1.353 acknowledged
-`set_model` and `apply_flag_settings` over stream-json. Worker tests cover history
-readback, message-boundary fork, source preservation, per-session environment,
-symlink cwd, hangs, crashes, and cleanup. A complete SDK/live-transport equivalence
-test has not been run or claimed.
+`pnpm test:real-controls` checks all of this against the installed Claude Code and
+SDK (last run with 2.1.354 and 0.3.354), as well as changing the model and effort
+on a live session. A full SDK transport has not been compared with this one.
 
 ## Authentication boundaries
 

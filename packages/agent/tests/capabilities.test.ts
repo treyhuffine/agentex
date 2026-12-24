@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { getProvider, listProviders } from "../src/index.js";
+import { getProvider, listProviders, UNSUPPORTED_CONTROLS } from "../src/index.js";
 
 describe("ProviderCapabilities", () => {
   it("every registered provider declares capabilities", () => {
@@ -22,8 +22,9 @@ describe("ProviderCapabilities", () => {
   });
 
   it("claude declares its capabilities", () => {
-    const { controlPlane, ...caps } = getProvider("claude").capabilities;
+    const { controlPlane, conversations, ...caps } = getProvider("claude").capabilities;
     expect(controlPlane).toBeDefined();
+    expect(conversations).toEqual({ read: true, fork: ["latest", "before_turn", "after_turn"] });
     expect(caps).toEqual({
       sessionTitleRead: true,
       sessionTitleWrite: true,
@@ -252,8 +253,7 @@ describe("ProviderCapabilities", () => {
 
   it("openclaw has no capabilities", () => {
     const { controlPlane, ...caps } = getProvider("openclaw").capabilities;
-    expect(controlPlane?.fork).toEqual([]);
-    expect(controlPlane?.resume).toBe(false);
+    expect(controlPlane).toEqual(UNSUPPORTED_CONTROLS);
     expect(Object.values(caps).every((v) => v === false)).toBe(true);
   });
 

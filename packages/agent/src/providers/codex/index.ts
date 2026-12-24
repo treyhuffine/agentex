@@ -3,12 +3,14 @@ import { codexSessionCodec } from "./codec.js";
 import { resolveAuthForProvider } from "../../utils/auth.js";
 import { codexTranscriptOps } from "./transcript.js";
 import { codexGoalCapability } from "./goal-capability.js";
-import { codexControlCapabilities } from "./control-capability.js";
+import { createConversations } from "../../conversations.js";
+import { codexControlCapabilities, codexConversationCapabilities } from "./capabilities.js";
 
 export const codexProvider: ProviderModule = {
   type: "codex",
   capabilities: {
     controlPlane: codexControlCapabilities,
+    conversations: codexConversationCapabilities,
     sessionTitleRead: true,
     sessionTitleWrite: true,
     nativeTitleGeneration: false,
@@ -58,6 +60,7 @@ export const codexProvider: ProviderModule = {
   probeCapabilities: (ctx) => import("../../telemetry/probe.js").then((m) => m.probeNativeTelemetry("codex", ctx)),
   readRateLimits: (ctx) => import("../../telemetry/rate-limit-read.js").then((m) => m.readNativeRateLimits("codex", ctx)),
   transcript: codexTranscriptOps,
+  conversations: createConversations(codexConversationCapabilities, async () => (await import("./conversations.js")).codexConversations),
   listModels: (options) => import("./discovery.js").then((m) => m.listCodexModels(options)),
   listModes: async (opts) => (await import("./modes.js")).listCodexModes(opts),
   attachSession: async (record, opts) =>
