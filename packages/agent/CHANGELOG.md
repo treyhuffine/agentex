@@ -1,4 +1,4 @@
-## Unreleased
+## 0.0.61 - Resume long Codex chats
 
 - Codex resumes long chats without returning the entire conversation to Agentex. If a server rejects the new option, Agentex retries the same thread without it. Large replies are read in one pass so a long history no longer exhausts the startup timeout while Agentex reads it.
 
