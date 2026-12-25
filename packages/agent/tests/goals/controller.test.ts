@@ -544,6 +544,20 @@ describe("GoalController", () => {
       expect(events[1]).toMatchObject({ status: "active", objective: "second" });
       expect(controller.getGoal()?.objective).toBe("second");
     });
+
+    it("takes a held provider's goal away before setting the next, and drops what is said about it later", async () => {
+      const calls: string[] = [];
+      const { controller, events } = makeHarness({
+        capability: SENTINEL_CAP, armNative: async (objective) => { calls.push(objective); return true; },
+        pauseNative: { kind: "held", pause: async () => { calls.push("take away"); return true; } },
+      });
+      await controller.setGoal("first");
+      await controller.setGoal("second");
+      expect(calls).toEqual(["first", "take away", "second"]);
+      expect(events).toEqual([expect.objectContaining({ status: "cleared", objective: "first" })]);
+      expect(controller.observe({ ...events[0]!, status: "active" })).toBe(false);
+      expect(controller.getGoal()).toMatchObject({ status: "active", objective: "second" });
+    });
   });
 
   describe("default sentinel loop (re-entrancy guard)", () => {

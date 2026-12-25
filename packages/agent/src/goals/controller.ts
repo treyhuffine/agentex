@@ -133,6 +133,8 @@ export class GoalController {
   private suspendNext = false;
   /** True while a paused goal lives only here, taken away from its provider. */
   private held = false;
+  /** The goal the last `setGoal` took over from. Its records can still arrive. */
+  private replaced: string | null = null;
   /** Bumped on every set/clear/pause so a stale in-flight loop cancels itself. */
   private generation = 0;
 
@@ -186,7 +188,12 @@ export class GoalController {
     }
 
     // Replace any active goal — emit a synthetic `cleared` for the old one.
+    this.replaced = null;
+    let takeAway: (() => Promise<boolean>) | null = null;
     if (this.state && !isTerminalGoalStatus(this.state.status)) {
+      const old = this.state.objective;
+      const native = this.providerOwns() && !this.held ? this.deps.pauseNative : undefined;
+      if (native?.kind === "held") takeAway = native.pause;
       this.transition({
         objective: this.state.objective,
         status: "cleared",
@@ -194,6 +201,7 @@ export class GoalController {
         enforced: this.state.enforced,
         source: "host",
       });
+      if (old !== objective) this.replaced = old;
     }
 
     this.generation++;
@@ -203,6 +211,10 @@ export class GoalController {
     this.sentinel = null;
     this.suspendNext = false;
     this.held = false;
+
+    // Claude would hold the running turn for the old goal, and only then look
+    // at the new one.
+    if (takeAway) await safeBool(takeAway());
 
     const enforce = options.enforce ?? "provider";
     const cap = this.deps.capability;
@@ -415,6 +427,7 @@ export class GoalController {
   observe(event: StreamEvent): boolean {
     if (event.type !== "goal_status") return true;
     const current = this.state;
+    if (this.replaced !== null && event.objective === this.replaced) return false;
     if (current) {
       const over = isTerminalGoalStatus(event.status);
       const sameGoal = !event.objective || (event.objective === current.objective

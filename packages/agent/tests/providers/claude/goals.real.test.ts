@@ -117,6 +117,22 @@ describe.skipIf(!installed("claude"))("real Claude Code goals", () => {
     expect(goals().slice(-3)).toEqual(["cleared", "active", "met"]);
   }, 40_000);
 
+  it("replaces a goal during its turn, without waiting for the old one to be met", async () => {
+    const { session, goals, events } = await start();
+    model.holdNext();
+    const { turn } = await session.setGoal("REPLACED goal");
+    await asked("REPLACED goal");
+    model.judgeGoal({ ok: true, reason: "the new one is met" });
+    const next = await session.setGoal("the goal that replaced it");
+    model.release();
+    expect((await turn!.result).status).toBe("completed");
+    expect((await next.turn!.result).status).toBe("completed");
+    await reaches(session, "met");
+    expect(session.getGoal()).toMatchObject({ objective: "the goal that replaced it", reason: "the new one is met" });
+    expect(goals()).toEqual(["cleared", "active", "met"]);
+    expect(events.filter((event) => event.type === "goal_status" && event.objective === "REPLACED goal")).toHaveLength(1);
+  }, 40_000);
+
   it("ends a goal the judge calls impossible", async () => {
     const { session, goals } = await start();
     model.judgeGoal({ ok: false, impossible: true, reason: "there is no zebra" });
