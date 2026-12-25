@@ -26,11 +26,11 @@ describe("Claude effort vocabulary", () => {
     }
   });
 
-  it("keeps a saved ultra meaning xhigh with Ultracode on, until the host says which", () => {
-    expect(claudeEffortFlagValue("ultra")).toBe("ultracode");
+  it.each(["ultra", "ultracode"])("reads %s as xhigh with Ultracode on, until the host says which", (effort) => {
+    expect(claudeEffortFlagValue(effort)).toBe("ultracode");
     // The flag beats the setting, so an explicit choice sends only the effort.
-    expect(claudeEffortFlagValue("ultra", true)).toBe("xhigh");
-    expect(claudeEffortFlagValue("ultra", false)).toBe("xhigh");
+    expect(claudeEffortFlagValue(effort, true)).toBe("xhigh");
+    expect(claudeEffortFlagValue(effort, false)).toBe("xhigh");
   });
 });
 
