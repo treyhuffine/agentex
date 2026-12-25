@@ -65,13 +65,13 @@ for (const [name, run] of Object.entries(TRANSPORTS)) describe(`Ultracode throug
     await expect(stat(started.args[started.args.indexOf("--settings") + 1]!)).rejects.toThrow();
   });
 
-  it("keeps a saved ultra effort meaning xhigh with Ultracode on", async () => {
-    await run({ model: "opus", effort: "ultra" });
+  it.each(["ultra", "ultracode"])("keeps the effort %s meaning xhigh with Ultracode on", async (effort) => {
+    await run({ model: "opus", effort });
     expect(effortOf(await launch())).toBe("ultracode");
   });
 
-  it("lets an explicit off win over a saved ultra effort", async () => {
-    await run({ model: "opus", effort: "ultra", ultracode: false });
+  it.each(["ultra", "ultracode"])("lets an explicit off win over the effort %s", async (effort) => {
+    await run({ model: "opus", effort, ultracode: false });
     const started = await launch();
     expect(effortOf(started)).toBe("xhigh");
     expect(started.settings).toEqual({ ultracode: false });

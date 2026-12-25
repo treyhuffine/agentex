@@ -1451,7 +1451,9 @@ reports it, and omits it when the CLI doesn't say. Offer the switch only when it
 Before 0.0.62 agentex listed Ultracode as Claude's top effort, `ultra`. A saved
 `effort: "ultra"` still means what it did, `xhigh` with Ultracode on, which is
 weaker than `max`. To move a saved value over, store `effort: "xhigh"` and
-`ultracode: true`. Codex's `ultra` is a real effort level and hasn't changed.
+`ultracode: true`. Claude Code's own shorthand, `effort: "ultracode"`, means the
+same. With `ultracode` set too, either one sends `xhigh` and the switch decides.
+Codex's `ultra` is a real effort level and hasn't changed.
 
 Agentex passes the switch through the same private `--settings` file as Fast,
 merged with any `--settings` in `extraArgs`. A raw `ultracode` there must agree.

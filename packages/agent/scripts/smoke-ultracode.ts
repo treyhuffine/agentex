@@ -88,6 +88,8 @@ try {
       [{ model: 'claude-opus-5-5', effort: 'low', ultracode: true, serviceTier: 'fast' }, 'low', true],
       [{ model: 'claude-opus-5-5', effort: 'low', ultracode: false, serviceTier: 'default' }, 'low', false],
       [{ effort: 'ultra' }, 'xhigh', true],
+      // The CLI's own shorthand turns it on over the setting, so an explicit off must not send it.
+      [{ effort: 'ultracode', ultracode: false }, 'xhigh', false],
     ];
     for (const [config, effort, on] of steps) {
       const { id: next, request }: { id: string; request: Seen } = await turn(transport, config, id);

@@ -20,11 +20,12 @@ export const CLAUDE_ULTRACODE_FLAG = "ultracode";
  * `ultra` is what agentex called Ultracode while it was on the effort scale.
  * Hosts still have it saved, and `claude --effort ultra` does not fail: it
  * warns on stderr and runs at the session default. So it keeps its old
- * meaning, `xhigh` with Ultracode on. The flag wins over the setting, so with
- * an explicit `config.ultracode` only the effort half is sent.
+ * meaning, `xhigh` with Ultracode on, the same as the flag's own shorthand.
+ * The flag wins over the setting, so with an explicit `config.ultracode` only
+ * the effort half of either is sent.
  */
 export function claudeEffortFlagValue(effort: string, ultracode?: boolean): string {
-  if (effort !== "ultra") return effort;
+  if (effort !== "ultra" && effort !== CLAUDE_ULTRACODE_FLAG) return effort;
   return ultracode === undefined ? CLAUDE_ULTRACODE_FLAG : "xhigh";
 }
 
