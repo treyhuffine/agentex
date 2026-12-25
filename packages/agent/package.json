@@ -41,7 +41,7 @@
     "build": "tsc",
     "prepack": "pnpm run build",
     "test": "vitest run",
-    "test:real-controls": "AGENTEX_REAL_CONTROLS=1 vitest run controls.real",
+    "test:real-controls": "AGENTEX_REAL_CONTROLS=1 vitest run controls.real goals.real",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "smoke": "tsx scripts/smoke.ts",

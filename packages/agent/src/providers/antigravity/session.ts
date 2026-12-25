@@ -8,6 +8,7 @@ import type {
   ClearGoalResult,
   GoalOptions,
   GoalState,
+  PauseGoalResult,
   SendHandle,
   SendOptions,
   SessionContext,
@@ -378,6 +379,14 @@ class AntigravitySession implements AgentSession {
 
   setGoal(objective: string, options?: GoalOptions): Promise<SetGoalResult> {
     return this.goals.setGoal(objective, options);
+  }
+
+  pauseGoal(): Promise<PauseGoalResult> {
+    return this.goals.pauseGoal();
+  }
+
+  resumeGoal(): Promise<SetGoalResult> {
+    return this.goals.resumeGoal();
   }
 
   clearGoal(options?: { reason?: "cleared" | "blocked" }): Promise<ClearGoalResult> {

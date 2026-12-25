@@ -41,6 +41,27 @@ describe("codexLineToStreamEvents — §5.4 mapping table", () => {
     }
   });
 
+  // Recorded from Codex 0.177.3 in Persistent mode.
+  it("a message sent mid-turn is an assistant message, and the tool call behind it isn't shown", () => {
+    const lines = [
+      { type: "response_item", payload: { type: "function_call", name: "send_message_to_user_async", arguments: "{\"message\":\"first note\"}", call_id: "call_1" } },
+      { type: "event_msg", payload: { type: "item_completed", item: { type: "AgentMessage", id: "call_1", content: [{ type: "Text", text: "first note" }], phase: "final_answer", delivery: "async" } } },
+      { type: "response_item", payload: { type: "function_call_output", call_id: "call_1", output: "{\"accepted\":true}" }, metadata: { delivered_assistant_message: "first note" } },
+    ];
+    const events = lines.flatMap((line) => codexLineToStreamEvents(mk({ timestamp: "2026-12-25T06:05:35.167Z", ...line }), CTX));
+    expect(events).toMatchObject([{ type: "assistant", text: "first note", phase: "final_answer", delivery: "async" }]);
+    expect(events).toHaveLength(1);
+  });
+
+  it("a question asked mid-turn reads the way Codex shows it live", () => {
+    const questions = [{ title: "Which database?", options: ["SQLite", "Postgres"] }, { title: "Which port?" }];
+    const events = codexLineToStreamEvents(mk({
+      type: "response_item",
+      payload: { type: "function_call", name: "request_user_input_async", arguments: JSON.stringify({ questions }), call_id: "call_2" },
+    }), CTX);
+    expect(events).toMatchObject([{ type: "assistant", text: "Which database?\n- SQLite\n- Postgres\n\nWhich port?", delivery: "async" }]);
+  });
+
   it("response_item/message preserves commentary and omits unknown phases", () => {
     const commentary = only(codexLineToStreamEvents(mk({
       type: "response_item",

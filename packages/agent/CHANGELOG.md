@@ -1,9 +1,11 @@
-## Unreleased - Read, branch, revert and steer any chat
+## Unreleased - Read, branch, revert and steer any chat, and goals you can stop
 
 - **Read and fork a saved conversation on Claude, Codex, OpenCode and Pi.** `providerConversations(provider)` takes a session id, needs no live session and never disturbs one that is open. `read()` returns turns (`id`, `prompt`, `messageIds`) and the provider's own records. `fork()` copies the conversation up to any turn, and the original stays as it is. One turn id works everywhere, whether the provider counts turns or messages, and a reply names its own (`conversationTurnId`, on Codex, Claude and OpenCode). Claude needs the optional package `@anthropic-ai/claude-agent-sdk`.
 - **`sessionControls(session)` for a live session.** `revert()` takes turns back on Codex and OpenCode 2 and reads the conversation back. Files are never touched. `steer()` adds to the running Codex turn you name, and to no other. `reconfigure()` changes the model, effort, mode and more without a restart, and `restartSession()` reopens the same conversation for the rest. Both refuse a setting the provider wouldn't apply (`liveConfiguration`, `restartConfiguration`). `listBackgroundProcesses()` and `terminateBackgroundProcess()` cover commands Codex left running.
 - **`send()` takes images and an output schema**, as a `SessionMessage`. `send(string)` is unchanged. A part the session can't take is refused before anything is sent. `config.outputSchema` works in one-shot runs too (Claude, Codex, Antigravity), with the parsed answer on `structuredOutput`. A provider that can't hold an answer to a schema refuses it.
 - **`stopTask()` works on OpenCode 2**, for the session's own jobs.
+- **`pauseGoal()` and `resumeGoal()`**, on every provider. Codex saves the pause with the conversation, and the session holds it elsewhere. `setGoal()` takes a `message` to start the work with, and returns the `turn` it started. A person's Stop is `pauseGoal()`, then `interrupt()`. See [Goals](README.md#goals).
+- **What Codex does in Persistent mode is visible.** A message or question it sends in the middle of a turn has `delivery: "async"` on its `assistant` event, live and from saved transcripts, and its waits are `sleep` tool calls.
 - Every operation answers with a typed result: what worked, what this provider or version can't do, what was refused, and whether a failure might have gone through. See [native controls](docs/native-controls.md) for the API and what each provider supports.
 
 Changes to what hosts already see:
@@ -15,6 +17,10 @@ Changes to what hosts already see:
 - **Codex sessions start in `config.modeId`.** It was sent where Codex ignores it.
 - **A prompt Pi refuses fails the turn at once.** It used to wait for an end that never came.
 - **A resumed Claude session has its `sessionId` before its first turn**, not only once Claude repeats it.
+- **Turns Codex starts by itself are reported, and `interrupt()` stops them.** With a goal set, Codex starts the next turn when one ends. agentex showed the session as idle while it worked, and `interrupt()` did nothing. Each now has `turn_start` (`trigger: "resume"`), `result` and `turn_end`, sets `controls.activeTurnId`, and `drain()` waits for it.
+- **`setGoal()` starts the work on Codex.** It used to save the goal and wait for the next message. When Codex has goals turned off, the emulation engine takes over.
+- **Claude goals read right.** A goal the person cleared was reported as met. One the judge calls impossible is now `blocked` with `reason`, one Claude refuses to run is `blocked` with `refused` instead of staying active, and the objective keeps its line breaks. Goals are followed in a session with its own `CLAUDE_CONFIG_DIR`, where they never were. The turn behind `/goal clear` is no longer shown as a reply.
+- `goal_status` and `getGoal()` gain `reason` and `startedAt`, and `blockedReason` gains `usage_limit`, `impossible` and `refused`. `AgentSession` gains two required methods, so a hand-written session needs `pauseGoal` and `resumeGoal`.
 - A repeated end-of-turn message no longer settles the next turn (Claude, Codex, Pi, Antigravity). Codex `result` events now carry their `turnId` and an `eventId`.
 
 `pnpm test:real-controls` runs the real Codex, Claude Code, OpenCode 1 and 2, and Pi against a model server inside the test, with no account or network.

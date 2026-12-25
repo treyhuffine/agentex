@@ -2,11 +2,11 @@ import type { GoalCapability } from "../../types.js";
 
 /**
  * Claude enforces goals natively via a Stop-hook + fast-model sentinel (the
- * `/goal` command). Binary met/not-met, self-clearing on completion.
+ * `/goal` command). One turn stays open until the judge says met or impossible,
+ * and the goal clears itself then.
  *
- * `statuses` describes the NATIVE producible set. A Claude session that falls to
- * the emulation engine (a custom `sentinel`, or `enforce:"emulate"`) can also
- * produce `blocked` (`blockedReason:"max_iterations"`) — see GoalController.
+ * Claude has no pause of its own: agentex clears its goal and keeps the
+ * objective, and resuming sets it again.
  *
  * Lives in its own leaf module (not `session.ts`) so `index.ts` can read the
  * static `capabilities.goals` field without pulling the heavy session machinery
@@ -15,7 +15,7 @@ import type { GoalCapability } from "../../types.js";
 export const claudeGoalCapability: GoalCapability = {
   mechanism: "sentinel",
   enforced: true,
-  statuses: ["active", "met", "cleared"],
+  statuses: ["active", "paused", "met", "blocked", "cleared"],
   clears: "both",
   telemetry: false,
 };

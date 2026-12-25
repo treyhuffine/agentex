@@ -52,7 +52,7 @@ describe("ProviderCapabilities", () => {
       goals: {
         mechanism: "sentinel",
         enforced: true,
-        statuses: ["active", "met", "cleared"],
+        statuses: ["active", "paused", "met", "blocked", "cleared"],
         clears: "both",
         telemetry: false,
       },

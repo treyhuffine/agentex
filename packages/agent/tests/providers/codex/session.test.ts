@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
 import { CodexSessionImpl } from "../../../src/providers/codex/session.js";
@@ -1877,6 +1877,130 @@ describe("CodexSession — interrupt", () => {
       },
     });
     await handle.result;
+  });
+});
+
+describe("CodexSession — turns Codex starts, and goals", () => {
+  const open = async (handlers: Parameters<typeof makeRpcProc>[0] = {}, onEvent?: (event: StreamEvent) => void | Promise<void>) => {
+    const events: StreamEvent[] = [];
+    const { proc, writes } = makeRpcProc({
+      initialize: () => ({}),
+      "thread/start": () => ({ thread: { id: "root" } }),
+      "turn/start": () => ({ turn: { id: "sent-turn", status: "inProgress" } }),
+      "turn/interrupt": () => ({}),
+      "thread/goal/set": (params) => ({ goal: { objective: "g", status: "active", ...params } }),
+      ...handlers,
+    });
+    const session = new CodexSessionImpl(proc, { onEvent: async (event) => { events.push(event); await onEvent?.(event); } }, "/tmp", "test-model", null);
+    await session.handshake();
+    const started = (id: string) => feedCodex(session, { jsonrpc: "2.0", method: "turn/started", params: { threadId: "root", turn: { id, status: "inProgress" } } });
+    const completed = (id: string, status = "completed") => feedCodex(session, {
+      jsonrpc: "2.0", method: "turn/completed", params: { threadId: "root", turn: { id, status }, usage: { input_tokens: 1, output_tokens: 1 } },
+    });
+    const flow = () => events.flatMap((event) => ["turn_start", "result", "turn_end"].includes(event.type) ? [`${event.type} ${event.turnId}`] : []);
+    return { proc, writes, session, events, started, completed, flow };
+  };
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+  it("reports a turn no send is behind, and stops it", async () => {
+    const { session, writes, events, started, completed, flow } = await open();
+    started("own-turn");
+    expect(session.state).toBe("thinking");
+    expect(session.controls.activeTurnId).toBe("own-turn");
+    await session.interrupt();
+    expect(paramsFor(writes, "turn/interrupt")).toEqual({ threadId: "root", turnId: "own-turn" });
+    completed("own-turn", "interrupted");
+    await vi.waitFor(() => expect(session.state).toBe("idle"));
+    expect(flow()).toEqual(["turn_start own-turn", "result own-turn", "turn_end own-turn"]);
+    expect(events.find((event) => event.type === "turn_start")).toMatchObject({ trigger: "resume" });
+    expect(events.find((event) => event.type === "turn_end")).toMatchObject({ trigger: "resume", reason: "result" });
+  });
+
+  it("keeps a turn that starts while the last one is still handing over its result", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const { session, writes, started, completed, flow } = await open({}, async (event) => { if (event.type === "result" && event.turnId === "sent-turn") await gate; });
+    const { result } = await session.send("go");
+    await tick();
+    completed("sent-turn");
+    started("own-turn");
+    release();
+    expect((await result).status).toBe("completed");
+    // The finished turn's cleanup must not take the running one with it.
+    expect(session.state).toBe("thinking");
+    await session.interrupt();
+    expect(paramsFor(writes, "turn/interrupt")["turnId"]).toBe("own-turn");
+    completed("own-turn", "interrupted");
+    await vi.waitFor(() => expect(session.state).toBe("idle"));
+    expect(flow()).toEqual(["result sent-turn", "turn_start own-turn", "result own-turn", "turn_end own-turn"]);
+  });
+
+  it("doesn't take a repeated start for a new turn", async () => {
+    const { session, started, completed, flow } = await open();
+    const { result } = await session.send("go");
+    started("sent-turn");
+    started("sent-turn");
+    completed("sent-turn");
+    await result;
+    started("sent-turn");
+    await tick();
+    expect({ state: session.state, flow: flow() }).toEqual({ state: "idle", flow: ["result sent-turn"] });
+  });
+
+  it("answers a message sent into it with its result", async () => {
+    const { session, started, completed, flow } = await open({ "turn/start": () => ({ turn: { id: "own-turn", status: "inProgress" } }) });
+    started("own-turn");
+    const { result } = await session.send("by the way");
+    completed("own-turn");
+    expect(await result).toMatchObject({ status: "completed", conversationTurnId: "own-turn" });
+    expect(flow()).toEqual(["turn_start own-turn", "result own-turn", "turn_end own-turn"]);
+  });
+
+  it("closes the turn when the process goes away", async () => {
+    const { proc, events, started } = await open();
+    started("own-turn");
+    proc.emit("exit", 1, null);
+    await tick();
+    expect(events.at(-1)).toMatchObject({ type: "turn_end", turnId: "own-turn", reason: "session_closed" });
+  });
+
+  it("sends the goal, then sets it", async () => {
+    const { session, writes, completed } = await open();
+    const { armed, mechanism, turn } = await session.setGoal("ship it", { message: "context\n\nship it" });
+    expect({ armed, mechanism }).toEqual({ armed: true, mechanism: "model-tools" });
+    expect(methodsWritten(writes).slice(-2)).toEqual(["turn/start", "thread/goal/set"]);
+    expect(paramsFor(writes, "turn/start")["input"]).toEqual([{ type: "text", text: "context\n\nship it" }]);
+    expect(paramsFor(writes, "thread/goal/set")).toEqual({ threadId: "root", objective: "ship it", status: "active" });
+    completed("sent-turn");
+    expect((await turn!.result).status).toBe("completed");
+  });
+
+  it("drives the goal itself when Codex has goals turned off, without repeating the message", async () => {
+    const { session, writes, events } = await open({ "thread/goal/set": () => new RpcError(-32600, "goals feature is disabled") });
+    expect(await session.setGoal("ship it")).toMatchObject({ armed: true, mechanism: "emulated" });
+    expect(writesFor(writes, "turn/start")).toHaveLength(1);
+    await tick();
+    expect(events.filter((event) => event.type === "goal_status")).toMatchObject([{ status: "active", source: "agentex" }]);
+  });
+
+  it("pauses and resumes on the thread", async () => {
+    const { session, writes } = await open();
+    await session.setGoal("ship it");
+    expect(await session.pauseGoal()).toEqual({ paused: true });
+    expect(await session.resumeGoal()).toEqual({ armed: true, mechanism: "model-tools" });
+    expect(writesFor(writes, "thread/goal/set").map((write) => (write["params"] as Record<string, unknown>)["status"])).toEqual(["active", "paused", "active"]);
+    expect(writesFor(writes, "turn/start")).toHaveLength(1);
+  });
+
+  it("doesn't call a message sent mid-turn the turn's answer", async () => {
+    const { session, completed } = await open();
+    const { result } = await session.send("go");
+    const say = (text: string, extra: object) => feedCodex(session, {
+      jsonrpc: "2.0", method: "item/completed", params: { threadId: "root", turnId: "sent-turn", item: { type: "agentMessage", id: text, text, phase: "final_answer", ...extra } },
+    });
+    say("a note", { delivery: "async" });
+    completed("sent-turn", "interrupted");
+    expect(await result).toMatchObject({ status: "aborted", summary: null });
   });
 });
 

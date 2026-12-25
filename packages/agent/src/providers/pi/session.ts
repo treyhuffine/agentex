@@ -13,6 +13,7 @@ import type {
   ClearGoalResult,
   GoalOptions,
   GoalState,
+  PauseGoalResult,
   StopTaskResult,
   SendHandle,
   SendOptions,
@@ -350,6 +351,14 @@ export class PiSession implements AgentSession {
 
   setGoal(objective: string, options?: GoalOptions): Promise<SetGoalResult> {
     return this._goals.setGoal(objective, options);
+  }
+
+  pauseGoal(): Promise<PauseGoalResult> {
+    return this._goals.pauseGoal();
+  }
+
+  resumeGoal(): Promise<SetGoalResult> {
+    return this._goals.resumeGoal();
   }
 
   clearGoal(options?: { reason?: "cleared" | "blocked" }): Promise<ClearGoalResult> {

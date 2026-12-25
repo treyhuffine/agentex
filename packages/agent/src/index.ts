@@ -220,6 +220,7 @@ export type {
   GoalSource,
   GoalCapability,
   GoalState,
+  PauseGoalResult,
   GoalOptions,
   SetGoalResult,
   ClearGoalResult,
@@ -265,6 +266,7 @@ export {
   isTerminalGoalStatus,
   goalStateFromEvent,
   latestGoalFromEvents,
+  optionalGoalFields,
   normalizeClaudeGoalAttachment,
   normalizeCodexGoalStatus,
   normalizeCodexGoalRecord,
@@ -273,6 +275,7 @@ export {
 } from "./goals/index.js";
 export type {
   GoalControllerDeps,
+  NativeGoalArm,
   GoalStatusEvent,
   NormalizedGoalFields,
 } from "./goals/index.js";

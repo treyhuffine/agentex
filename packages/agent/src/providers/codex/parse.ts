@@ -7,7 +7,7 @@ import type {
   StreamEvent,
   TokenUsage,
 } from "../../types.js";
-import { normalizeCodexGoalRecord } from "../../goals/normalize.js";
+import { normalizeCodexGoalRecord, optionalGoalFields } from "../../goals/normalize.js";
 
 const PROVIDER_TYPE = "codex";
 
@@ -207,12 +207,9 @@ function buildCodexGoalEvent(
     met: fields.met,
     enforced: fields.enforced,
     source: fields.source,
+    ...optionalGoalFields(fields),
     ...base,
   };
-  if (fields.blockedReason !== undefined) ev.blockedReason = fields.blockedReason;
-  if (fields.tokensUsed !== undefined) ev.tokensUsed = fields.tokensUsed;
-  if (fields.timeUsedSeconds !== undefined) ev.timeUsedSeconds = fields.timeUsedSeconds;
-  if (fields.tokenBudget !== undefined) ev.tokenBudget = fields.tokenBudget;
   return ev;
 }
 
@@ -461,6 +458,10 @@ function parseV2Notification(event: Record<string, unknown>): StreamEvent | Stre
         };
       }
       if (isMcpToolCallItem(itemType)) return mcpToolCallEvent("started", item, itemId, base);
+      // Persistent mode waits between checks. A tool call, as the rollout has it.
+      if (itemType === "sleep") {
+        return { type: "tool_call", toolCallId: itemId, name: "sleep", input: { duration_ms: asNullableNumber(item["durationMs"]) }, ...base };
+      }
       // reasoning, agentMessage, userMessage — wait for item/completed.
       return null;
     }
@@ -492,6 +493,9 @@ function parseV2Notification(event: Record<string, unknown>): StreamEvent | Stre
       };
     }
     if (isMcpToolCallItem(itemType)) return mcpToolCallEvent("completed", item, itemId, base);
+    if (itemType === "sleep") {
+      return { type: "tool_result", toolCallId: itemId, toolName: "sleep", content: "", isError: false, exitCode: null, ...base };
+    }
     if (itemType === "agentMessage") {
       const directText = asString(item["text"], "");
       if (directText || directText === "") {
@@ -500,6 +504,7 @@ function parseV2Notification(event: Record<string, unknown>): StreamEvent | Stre
           type: "assistant",
           text: directText,
           ...(phase ? { phase } : {}),
+          ...(item["delivery"] === "async" ? { delivery: "async" as const } : {}),
           ...base,
         };
       }

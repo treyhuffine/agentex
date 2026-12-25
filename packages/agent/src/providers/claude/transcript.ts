@@ -505,6 +505,25 @@ export async function peekClaudeTranscript(filePath: string): Promise<ClaudePeek
 // ---------------------------------------------------------------------------
 
 /**
+ * A session's transcript file: directly by its folder, then by scanning for the
+ * session id. `claudeHome` is the session's own config folder, when it has one.
+ */
+export async function locateClaudeTranscript(
+  sessionId: string,
+  cwd: string | null,
+  claudeHome?: string,
+): Promise<FoundTranscript | null> {
+  const home = claudeHome ? { claudeHome } : {};
+  if (cwd) {
+    const loc = await getClaudeTranscriptPath({ sessionId, cwd, ...home });
+    if (await pathExists(loc.filePath)) return { filePath: loc.filePath, cwd: loc.canonicalCwd };
+    // cwd was wrong (e.g. session was launched in a different worktree); scan.
+  }
+  const found = await findClaudeTranscriptBySessionId({ sessionId, ...home });
+  return found ? { filePath: found.filePath, cwd: found.cwd } : null;
+}
+
+/**
  * Polymorphic transcript ops for Claude. Delegates to the named functions
  * above; mounted as `claudeProvider.transcript` so apps doing runtime-
  * dispatched recovery can call `getProvider(name).transcript.find(...)`
@@ -517,21 +536,7 @@ export async function peekClaudeTranscript(filePath: string): Promise<ClaudePeek
  */
 export const claudeTranscriptOps: TranscriptOps<StreamEvent> = {
   async find(opts): Promise<FoundTranscript | null> {
-    // Fast path: cwd hint provided → direct O(1) lookup.
-    if (opts.cwd) {
-      const loc = await getClaudeTranscriptPath({
-        sessionId: opts.sessionId,
-        cwd: opts.cwd,
-      });
-      if (await pathExists(loc.filePath)) {
-        return { filePath: loc.filePath, cwd: loc.canonicalCwd };
-      }
-      // cwd was wrong (e.g. session was launched in a different worktree);
-      // fall through to scan.
-    }
-    const found = await findClaudeTranscriptBySessionId({ sessionId: opts.sessionId });
-    if (!found) return null;
-    return { filePath: found.filePath, cwd: found.cwd };
+    return locateClaudeTranscript(opts.sessionId, opts.cwd ?? null);
   },
   read(opts) {
     return readClaudeTranscript(opts);

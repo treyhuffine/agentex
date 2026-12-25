@@ -206,8 +206,8 @@ export interface ProviderRuntimeReport {
  * `active|paused|complete|budget-limited` thread status into one ladder.
  *
  *  - "active"  — armed, in progress.            (Claude met:false; Codex active)
- *  - "paused"  — retained, tracking suspended.  (Codex paused; not native to
- *                Claude — reachable there only via the emulation engine.)
+ *  - "paused"  — kept, but nobody works on it.  (Codex thread status; held by
+ *                agentex on every other provider. See `AgentSession.pauseGoal`.)
  *  - "met"     — satisfied / complete.          (Claude met:true; Codex complete)
  *  - "blocked" — cannot proceed. Absorbs Codex `budget-limited`, a user-input
  *                blocker, and the emulation engine's iteration cap. Carries a
@@ -216,8 +216,24 @@ export interface ProviderRuntimeReport {
  */
 export type GoalStatus = "active" | "paused" | "met" | "blocked" | "cleared";
 
-/** Why a `blocked` goal is blocked. */
-export type GoalBlockedReason = "budget" | "needs_input" | "max_iterations" | "sentinel_error";
+/**
+ * Why a `blocked` goal is blocked.
+ *
+ *  - "budget"         — the goal's own token budget ran out. (Codex)
+ *  - "usage_limit"    — the account's usage limit was reached. (Codex)
+ *  - "needs_input"    — the agent, or the host, says it needs a person.
+ *  - "impossible"     — the judge decided it can't be met. `reason` says why. (Claude)
+ *  - "refused"        — the provider would not take the goal. `errorMessage` says why.
+ *  - "max_iterations" / "sentinel_error" — the emulation engine gave up.
+ */
+export type GoalBlockedReason =
+  | "budget"
+  | "usage_limit"
+  | "needs_input"
+  | "impossible"
+  | "refused"
+  | "max_iterations"
+  | "sentinel_error";
 
 /** Who last changed the goal state. */
 export type GoalSource = "host" | "model" | "sentinel" | "agentex";
@@ -261,14 +277,18 @@ export interface GoalState {
   source: GoalSource;
   /** Why a `blocked` goal is blocked. Absent unless status === "blocked". */
   blockedReason?: GoalBlockedReason;
-  /** Error from goal evaluation when blockedReason is `sentinel_error`. */
+  /** What went wrong, when blockedReason is `sentinel_error` or `refused`. */
   errorMessage?: string;
-  /** Codex telemetry, when the provider reports it (reverse-engineered fields). */
+  /** What the judge last said about the goal: what is missing, or why it is met. (Claude) */
+  reason?: string;
+  /** When this goal began, when the provider says. Tells two goals with the same words apart. (Codex) */
+  startedAt?: string;
+  /** Tokens and working time spent on the goal. Codex reports them as it goes, Claude once at the end. */
   tokensUsed?: number;
   timeUsedSeconds?: number;
   /** Codex soft budget when set via create_goal / `/goal --tokens`. */
   tokenBudget?: number;
-  /** Continuation turns the emulation engine has driven. Absent for native goals. */
+  /** Continuation turns the emulation engine has driven, or the rounds Claude reports once the goal is met. */
   iterations?: number;
   /** ISO timestamp of the last transition. */
   updatedAt: string;
@@ -298,14 +318,34 @@ export interface GoalOptions {
    * against infinite loops. Default 12. Ignored for non-enforced goals.
    */
   maxIterations?: number;
+  /**
+   * What to send to start the work, when it should say more than the
+   * objective: images, or the host's own context. Default: the objective.
+   * Claude's native goal is the `/goal` command, which carries the objective
+   * and nothing else, so it is ignored there.
+   */
+  message?: string | SessionMessage;
 }
 
-/** Result of `AgentSession.setGoal`. */
+/** Result of `AgentSession.setGoal` and `AgentSession.resumeGoal`. */
 export interface SetGoalResult {
   /** True when the goal was armed. */
   armed: boolean;
   /** The mechanism actually used (may differ from the request after fallback). */
   mechanism: "sentinel" | "model-tools" | "emulated";
+  /**
+   * The turn that starts the work, the same handle `send()` gives. Its result
+   * is not the goal's: Codex and the emulation engine keep starting turns after
+   * it. Absent when nothing was sent (an advisory goal, or a goal Codex resumes
+   * by itself).
+   */
+  turn?: SendHandle;
+}
+
+/** Outcome of `AgentSession.pauseGoal`. */
+export interface PauseGoalResult {
+  /** True when an active goal is now paused. False when none was, or the provider refused. */
+  paused: boolean;
 }
 
 /** Outcome of `AgentSession.clearGoal`. */
@@ -1351,6 +1391,13 @@ export type StreamEvent =
        * older wire formats, and ordinary Claude text.
        */
       phase?: "commentary" | "final_answer";
+      /**
+       * Set when the agent sent this to the person in the middle of its work,
+       * without ending the turn. Codex does it in Persistent mode, where a turn
+       * can stay open for hours, so a host that waits for the turn to end before
+       * telling the person would never show it.
+       */
+      delivery?: "async";
     } & BaseStreamEventFields)
   | ({
       /**
@@ -1500,6 +1547,8 @@ export type StreamEvent =
       source: GoalSource;
       blockedReason?: GoalBlockedReason;
       errorMessage?: string;
+      reason?: string;
+      startedAt?: string;
       tokensUsed?: number;
       timeUsedSeconds?: number;
       tokenBudget?: number;
@@ -1567,8 +1616,11 @@ export type StreamEvent =
    * by itself. A host keying off its own `send()` sees that turn as idle and
    * reports the session as finished while it is visibly working.
    *
-   * Emitted for host-initiated turns too, so `turn_start` → `result` describes
-   * turn liveness straight off the stream.
+   * Claude and Antigravity emit it for host-initiated turns too, so
+   * `turn_start` → `turn_end` describes turn liveness straight off the stream.
+   * Codex and OpenCode emit it only for the turns they start by themselves
+   * (Codex to carry on with a goal, OpenCode when background work comes back).
+   * `send()` already covers the rest there.
    *
    * Deliberately does not name the background task behind a `resume`. Claude
    * delivers a task's result and opens the turn as two unlinked records, and
@@ -2123,11 +2175,17 @@ export interface AgentSession {
    * the emulation engine otherwise. Resolves once the goal is armed — NOT when
    * it is met; watch for `goal_status` stream events for that.
    *
-   * Initial turn: Claude native `/goal` and the emulation engine both kick off
-   * a turn directed at the objective (mirroring native `/goal`, which starts
-   * immediately). Codex native goal mode only seeds durable thread state and
-   * starts NO turn — the model works toward it on your next `send()`. Advisory
-   * goals never start a turn.
+   * Setting a goal starts the work. The objective (or `options.message`) goes
+   * out as a turn, and `turn` is its handle. Advisory goals never start one.
+   *
+   * After that turn: Claude keeps the one turn open until the goal is met. Codex
+   * ends it and starts more by itself until the goal is complete, each reported
+   * as `turn_start` with `trigger: "resume"`. The emulation engine sends the next
+   * turn. So close out on `goal_status`, not on the first `result`.
+   *
+   * `interrupt()` stops the turn and nothing else. The goal stays active: Codex
+   * picks it up again when the conversation is reopened, and Claude at the next
+   * message. A person's Stop is `pauseGoal()`, then `interrupt()`.
    *
    * Enforcement caveat: Claude's native arm is fire-and-forget — a CLI that
    * doesn't honor headless `/goal` will report `armed: true` while nothing
@@ -2146,6 +2204,24 @@ export interface AgentSession {
    * goal is active.
    */
   clearGoal(options?: { reason?: "cleared" | "blocked" }): Promise<ClearGoalResult>;
+
+  /**
+   * Keep the goal, but stop working toward it. Emits `goal_status` with status
+   * "paused". The running turn carries on, so call `interrupt()` after this to
+   * stop it too. Resolves `{paused:false}` when no goal is active or the
+   * provider refused.
+   *
+   * Codex saves the pause with the conversation. Every other provider's pause
+   * lives in this session, so a host that needs it after a restart keeps the
+   * objective itself and calls `setGoal` again.
+   */
+  pauseGoal(): Promise<PauseGoalResult>;
+
+  /**
+   * Work toward a paused goal again, or give a blocked one another go. Resolves
+   * `{armed:false}` when there is neither.
+   */
+  resumeGoal(): Promise<SetGoalResult>;
 
   /** Current goal state, or null when none is armed. Reads live in-memory state. */
   getGoal(): GoalState | null;

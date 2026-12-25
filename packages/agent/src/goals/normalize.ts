@@ -5,6 +5,7 @@ import type {
   GoalStatus,
   StreamEvent,
 } from "../types.js";
+import { isoTime } from "../utils/jsonl-lines.js";
 
 /** Max objective length, matching both native providers (Claude + Codex). */
 export const GOAL_OBJECTIVE_MAX = 4000;
@@ -34,9 +35,12 @@ export interface NormalizedGoalFields {
   source: GoalSource;
   blockedReason?: GoalBlockedReason;
   errorMessage?: string;
+  reason?: string;
+  startedAt?: string;
   tokensUsed?: number;
   timeUsedSeconds?: number;
   tokenBudget?: number;
+  iterations?: number;
 }
 
 /** A goal status is terminal when no further work happens against it. */
@@ -49,24 +53,39 @@ function numberOrUndefined(value: unknown): number | undefined {
 }
 
 /**
- * Normalize a Claude `goal_status` attachment
- * (`{type:"goal_status", met, sentinel, condition}`) into goal fields. Returns
- * null when the object isn't a goal_status attachment. Claude goals are always
- * sentinel-enforced and binary (`met:false → active`, `met:true → met`).
+ * Normalize a Claude `goal_status` attachment into goal fields. Returns null
+ * when the object isn't one. Recorded from Claude Code 2.1.354:
+ *
+ *   `{met:false, sentinel:true}`                        the goal was set
+ *   `{met:false, reason}`                               checked, not met yet
+ *   `{met:true, reason, iterations, durationMs, tokens}` met
+ *   `{met:false, failed:true, reason, iterations, …}`   judged impossible, given up
+ *   `{met:true, sentinel:true}`                         cleared (`/goal clear`)
  */
 export function normalizeClaudeGoalAttachment(
   attachment: Record<string, unknown> | null | undefined,
 ): NormalizedGoalFields | null {
   if (!attachment || attachment["type"] !== "goal_status") return null;
   const condition = typeof attachment["condition"] === "string" ? attachment["condition"] : "";
-  const met = attachment["met"] === true;
-  return {
+  const metFlag = attachment["met"] === true;
+  const cleared = metFlag && attachment["sentinel"] === true;
+  const failed = attachment["failed"] === true;
+  const fields: NormalizedGoalFields = {
     objective: condition,
-    status: met ? "met" : "active",
-    met,
+    status: cleared ? "cleared" : metFlag ? "met" : failed ? "blocked" : "active",
+    met: metFlag && !cleared,
     enforced: true,
-    source: "sentinel",
+    source: cleared ? "host" : "sentinel",
   };
+  if (failed) fields.blockedReason = "impossible";
+  if (typeof attachment["reason"] === "string" && attachment["reason"]) fields.reason = attachment["reason"];
+  const iterations = numberOrUndefined(attachment["iterations"]);
+  const durationMs = numberOrUndefined(attachment["durationMs"]);
+  const tokens = numberOrUndefined(attachment["tokens"]);
+  if (iterations !== undefined) fields.iterations = iterations;
+  if (durationMs !== undefined) fields.timeUsedSeconds = Math.round(durationMs / 1000);
+  if (tokens !== undefined) fields.tokensUsed = tokens;
+  return fields;
 }
 
 /**
@@ -91,10 +110,11 @@ export function normalizeCodexGoalStatus(raw: string | null | undefined): {
     case "budget-limited":
     case "budget_limited":
     case "budgetlimited": // camelCase `budgetLimited`, lowercased
+      return { status: "blocked", met: false, blockedReason: "budget" };
     case "usage-limited":
     case "usage_limited":
     case "usagelimited": // camelCase `usageLimited`, lowercased
-      return { status: "blocked", met: false, blockedReason: "budget" };
+      return { status: "blocked", met: false, blockedReason: "usage_limit" };
     case "blocked":
       return { status: "blocked", met: false, blockedReason: "needs_input" };
     case "cleared":
@@ -134,6 +154,11 @@ export function normalizeCodexGoalRecord(
     source: resolvedSource,
   };
   if (blockedReason) fields.blockedReason = blockedReason;
+  const startedAt = goal["createdAt"] ?? goal["created_at"];
+  if (typeof startedAt === "number" && Number.isFinite(startedAt)) {
+    const started = isoTime(startedAt, "seconds");
+    if (started) fields.startedAt = started;
+  }
   const tokensUsed = numberOrUndefined(goal["tokensUsed"] ?? goal["tokens_used"]);
   const timeUsed = numberOrUndefined(goal["timeUsedSeconds"] ?? goal["time_used_seconds"]);
   const tokenBudget = numberOrUndefined(goal["tokenBudget"] ?? goal["token_budget"]);
@@ -158,21 +183,32 @@ export function latestGoalFromEvents(events: Iterable<StreamEvent>): GoalState |
   return latest;
 }
 
+/** The optional goal fields that are set, for building an event or a state. */
+export function optionalGoalFields(
+  fields: Partial<NormalizedGoalFields>,
+): Pick<NormalizedGoalFields, "blockedReason" | "errorMessage" | "reason" | "startedAt" | "tokensUsed" | "timeUsedSeconds" | "tokenBudget" | "iterations"> {
+  const { blockedReason, errorMessage, reason, startedAt, tokensUsed, timeUsedSeconds, tokenBudget, iterations } = fields;
+  return {
+    ...(blockedReason !== undefined ? { blockedReason } : {}),
+    ...(errorMessage !== undefined ? { errorMessage } : {}),
+    ...(reason !== undefined ? { reason } : {}),
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    ...(tokensUsed !== undefined ? { tokensUsed } : {}),
+    ...(timeUsedSeconds !== undefined ? { timeUsedSeconds } : {}),
+    ...(tokenBudget !== undefined ? { tokenBudget } : {}),
+    ...(iterations !== undefined ? { iterations } : {}),
+  };
+}
+
 /** Project a `goal_status` stream event back into the durable `GoalState`. */
 export function goalStateFromEvent(event: GoalStatusEvent): GoalState {
-  const state: GoalState = {
+  return {
     objective: event.objective,
     status: event.status,
     met: event.met,
     enforced: event.enforced,
     source: event.source,
+    ...optionalGoalFields(event),
     updatedAt: event.timestamp,
   };
-  if (event.blockedReason !== undefined) state.blockedReason = event.blockedReason;
-  if (event.errorMessage !== undefined) state.errorMessage = event.errorMessage;
-  if (event.tokensUsed !== undefined) state.tokensUsed = event.tokensUsed;
-  if (event.timeUsedSeconds !== undefined) state.timeUsedSeconds = event.timeUsedSeconds;
-  if (event.tokenBudget !== undefined) state.tokenBudget = event.tokenBudget;
-  if (event.iterations !== undefined) state.iterations = event.iterations;
-  return state;
 }

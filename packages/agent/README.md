@@ -485,11 +485,11 @@ interface BaseStreamEventFields {
 Variants:
 
 - `system` — Session init (`subtype`, `model`, `cwd`, `tools`, `permissionMode`). Claude init events also include `slashCommands?: string[]` and `skills?: string[]` when Claude Code reports them.
-- `assistant` — Text output from the agent (`text`). An optional `phase` tells progress updates from the answer: `"commentary"` is a note written for the user mid-turn (what the agent found, what it will do next), `"final_answer"` is Codex's terminal answer. Codex sets it on its messages. Claude sets `"commentary"` on its progress updates: Claude Code requests `thinking.display: "updates"`, so the notes the model writes between tool calls arrive as thinking blocks with text (the reasoning itself stays empty), and agentex reports them as commentary, live and from saved transcripts. Ordinary Claude text has no phase.
+- `assistant` — Text output from the agent (`text`). An optional `phase` tells progress updates from the answer: `"commentary"` is a note written for the user mid-turn (what the agent found, what it will do next), `"final_answer"` is Codex's terminal answer. Codex sets it on its messages. Claude sets `"commentary"` on its progress updates: Claude Code requests `thinking.display: "updates"`, so the notes the model writes between tool calls arrive as thinking blocks with text (the reasoning itself stays empty), and agentex reports them as commentary, live and from saved transcripts. Ordinary Claude text has no phase. `delivery: "async"` marks a message or a question the agent sent the person in the middle of its work, without ending the turn. Codex does this in Persistent mode, where a turn can stay open for hours, so show it, and notify, without waiting for the turn to end.
 - `assistant_delta` — Incremental assistant text for typewriter UIs (`text`, `blockIndex`, and `phase: "commentary"` for a Claude progress update). Opt-in via `config.includePartialMessages` (claude). Purely additive: the consolidated `assistant` event still fires when the block completes, with a matching `messageId` so you can reconcile optimistic delta text against the durable event.
 - `thinking` — Agent's internal reasoning (`text`, often empty: current Claude and Codex models return none)
 - `thinking_delta` — Incremental thinking text (`text`, `blockIndex`), same flag, best-effort. Current Claude models return no reasoning text (the thinking block is empty, signature only), and their progress updates stream as `assistant_delta` instead. Treat as advisory UI sugar.
-- `tool_call` — Agent invoked a tool (`toolCallId: string | null`, `name`, `input`)
+- `tool_call` — Agent invoked a tool (`toolCallId: string | null`, `name`, `input`). Codex waiting inside a turn is one too: `name: "sleep"`, `input: { duration_ms }`, with its `tool_result` when it wakes.
 - `unknown` — Fallback for unrecognized wire events (`subtype` = the provider's `type` field). Forward-compat access to new CLI events via `raw` without a library update.
 - `tool_result` — Tool returned a result (`toolCallId: string | null`, `toolName: string | null`, `content`, `isError`, `exitCode: number | null`). `toolName` mirrors the matching `tool_call.name` (correlated for you), so you don't need your own `toolCallId → name` cache; null when no preceding `tool_call` was seen on the stream.
 - `rate_limit` — Provider reported rate-limit state (`status`, `limitType`, `resetAt`, `overageStatus`, `isUsingOverage`)
@@ -499,8 +499,9 @@ Variants:
 - `permission_mode` — Permission mode change mid-session (`permissionMode: string`). Claude only, e.g., when the user accepts a plan and the session leaves `plan` mode.
 - `background_task` — Provider-neutral lifecycle for work that can outlive the root turn (`taskId`, `taskType`, `phase`, `status`, `description`, `summary`, `parentTaskId`, `backgrounded`, `toolUseId`, `report`). A terminal task event never settles the root turn.
 - `plan` — The agent's plan (its to-do list) changed (`steps: { id, title, activeTitle, status }[]`, `explanation`). Always the whole current list; keep the latest. See [The agent's plan](#the-agents-plan).
-- `turn_start` — A turn opened (`turnId`, `trigger`). `trigger` is `"send"` when the host dispatched it and `"resume"` when the provider started it on its own — Claude does the latter when a background task's result comes back, opening a turn no `send()` can see. Track "is the agent working" from `turn_start` → `turn_end`, not from your own dispatch. `turnId` is session-local (`turn-1`, `turn-2`, …), not a provider id. `turn_start` deliberately does not name the task behind a `resume`: Claude delivers a task's result and opens the turn as two unlinked records, so with several tasks in flight the pairing is not recoverable from the wire — correlate through `background_task.report` and `toolUseId` instead.
+- `turn_start` — A turn opened (`turnId`, `trigger`). `trigger` is `"send"` when the host dispatched it and `"resume"` when the provider started it on its own: Claude and OpenCode when background work comes back, Codex to carry on with a goal. No `send()` can see those turns. Claude and Antigravity send the event for every turn, so track "is the agent working" from `turn_start` → `turn_end` there. Codex and OpenCode send it only for the turns they start, so count your own `send()` as well. `turnId` is session-local on Claude (`turn-1`, `turn-2`, …) and Codex's own turn id on Codex. `turn_start` deliberately does not name the task behind a `resume`: Claude delivers a task's result and opens the turn as two unlinked records, so with several tasks in flight the pairing is not recoverable from the wire — correlate through `background_task.report` and `toolUseId` instead.
 - `turn_end` — The matching close (`turnId`, `trigger`, `reason`). Exactly one per `turn_start`, carrying the same `turnId`. **Close on this, not on `result`.** `reason: "result"` is a normal completion whose payload arrives as the accompanying `result` event, ordered immediately before this one. `"cancelled" | "discarded" | "refused"` are the CLI's verdicts on a message that opened a turn and produced no result at all, and `"session_closed"` is a turn still open when the session went down. A host pairing `turn_start` with `result` stays busy forever on those four paths.
+- `goal_status` — The session's goal changed, or was checked again (`objective`, `status`, `source`, `blockedReason`, `errorMessage`, `reason`, `startedAt`, `tokensUsed`, `timeUsedSeconds`, `iterations`). Keep the latest. Codex repeats it as its token and time counts move. See [Goals](#goals).
 - `result` — Final result (`text`, `costUsd`, `isError`, `stopReason`, `terminalReason`, `numTurns`, `durationMs`). The outcome payload, not the close signal — see `turn_end`.
 
 Lifecycle events (via `onLifecycle`) report phases: `preparing`, `spawning`, `running`, `waiting_for_input`, `completed`, `cancelled`, `error`.
@@ -767,6 +768,48 @@ builds its list one call at a time, so agentex follows the calls in order and
 reports a change once the call's result confirms it. A subagent's private list
 is not reported, but Claude's Tasks are one list shared with the subagents the
 session starts, so their updates move it too.
+
+### Goals
+
+`setGoal()` gives a session something to finish, and starts work on it.
+
+```typescript
+const goal = await session.setGoal("Every test in packages/agent passes", {
+  message: "Your team's context, then: every test in packages/agent passes", // optional
+});
+await goal.turn?.result;    // the first turn, not the goal
+session.getGoal();          // { objective, status, met, reason, … } | null
+
+await session.pauseGoal();  // keep the goal, stop working toward it
+await session.interrupt();  // and stop the turn that is running
+await session.resumeGoal();
+await session.clearGoal();
+```
+
+Follow `goal_status`, not the first `result`. The work goes on after that turn:
+
+| | How it keeps going | Who decides it is done | Pause |
+|---|---|---|---|
+| Claude | one turn stays open (`/goal`) | a second model, whose verdict is in `reason` | held by the session |
+| Codex | it starts the next turn itself (`turn_start`, `trigger: "resume"`) | the agent | saved with the conversation |
+| Others | agentex sends the next turn | your `sentinel`, or the agent | held by the session |
+
+- **A person's Stop is `pauseGoal()`, then `interrupt()`.** `interrupt()` ends the
+  turn and leaves the goal on. Codex picks it up again as soon as the conversation
+  is reopened, and Claude at the next message.
+- **`interrupt()` reaches the turns Codex starts**, and `controls.activeTurnId`
+  names them.
+- **A goal that stops short is `blocked`**, and `blockedReason` says why:
+  `impossible` (Claude's judge, with its `reason`), `refused` (Claude won't run
+  goals here, with `errorMessage`), `budget`, `usage_limit`, `needs_input`,
+  `max_iterations` or `sentinel_error`.
+- **After a restart**, a reopened session reports the goal its conversation has.
+  A pause held by the session is gone, so keep the objective and set it again.
+- **Claude takes the objective alone.** It is the `/goal` command, up to 4,000
+  characters, so `message` is left out there.
+- **Codex's Persistent mode is not a goal.** It is an effort, `persistent`, on the
+  models that list it: one turn that stays open, sleeps while it waits, takes your
+  messages as they come and writes back with `delivery: "async"`.
 
 ### Read, branch, revert and steer
 

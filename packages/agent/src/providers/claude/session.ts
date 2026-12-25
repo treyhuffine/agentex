@@ -9,6 +9,7 @@ import { prepareClaudeServiceTier } from "./service-tier.js";
 import type { ChildProcess } from "node:child_process";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { stat } from "node:fs/promises";
 import type {
   BackgroundTaskType,
   TurnTrigger,
@@ -17,6 +18,7 @@ import type {
   ClearGoalResult,
   GoalOptions,
   GoalState,
+  PauseGoalResult,
   SendHandle,
   SendOptions,
   SessionContext,
@@ -34,7 +36,7 @@ import { claudeSessionCodec } from "./codec.js";
 import { backgroundTaskEventFromClaude } from "./parse.js";
 import { applyClaudePlanTools, ClaudePlanTracker } from "./plan.js";
 import { createSessionRecord } from "../../sessions/record.js";
-import { claudeTranscriptOps } from "./transcript.js";
+import { claudeTranscriptOps, locateClaudeTranscript } from "./transcript.js";
 import { findBinary } from "../../utils/binary.js";
 import { buildEnv, ensurePathInEnv } from "../../utils/env.js";
 import { translateEndpoint } from "../../utils/endpoint.js";
@@ -43,6 +45,18 @@ import { buildSkillsDir, cleanupSkillsDir } from "../../utils/skills.js";
 import { claudeFeatureArgs, cleanupMcpConfig, stageMcpConfig } from "./mcp.js";
 import { createToolNameTracker } from "../../utils/tool-names.js";
 import { claudeContextUsage, claudeUsageRateLimits, parseClaudeStreamEvent, classifyClaudeAuthFromResult, CLAUDE_LOGIN_COMMAND, type PartialStreamContext } from "./parse.js";
+
+/** The root turn that is running. */
+interface OpenTurn {
+  turnId: string;
+  trigger: TurnTrigger;
+  commandUuids: Set<string>;
+  /** Opened by a goal command of our own, which the host sees no turn for. */
+  quiet: boolean;
+}
+
+/** What a turn looks like to a host. A quiet turn reports none of it. */
+const QUIET_TURN_EVENTS: ReadonlySet<StreamEvent["type"]> = new Set(["turn_start", "assistant", "assistant_delta", "thinking", "result", "turn_end"]);
 
 /** A pending `send()` whose `result` Promise hasn't settled yet. */
 interface PendingResult {
@@ -309,7 +323,7 @@ export class ClaudeSessionImpl implements AgentSession {
    *
    * An empty set means the provider opened this turn itself.
    */
-  private _openTurn: { turnId: string; trigger: TurnTrigger; commandUuids: Set<string> } | null = null;
+  private _openTurn: OpenTurn | null = null;
   /** Monotonic turn counter, so `turn_start`/`turn_end` can be paired by id. */
   private _turnSeq = 0;
   /**
@@ -443,6 +457,15 @@ export class ClaudeSessionImpl implements AgentSession {
   /** Tail state for observing native goal_status (transcript-only, not on stdout). */
   private _goalScanOffset = 0;
   private _goalPoll: ReturnType<typeof setInterval> | null = null;
+  private _goalScanning = false;
+  /** The `/goal <objective>` we sent, until its turn ends: whether Claude took the goal. */
+  private _goalCommand: { uuid: string; taken: boolean } | null = null;
+  /** `/goal clear` messages of ours. The host asked for a control call, not a turn. */
+  private readonly _quietCommands = new Set<string>();
+  /** Set while a quiet turn is reporting its end, after `_openTurn` is gone. */
+  private _closingQuietly = false;
+  /** Our clears whose record may still turn up in the transcript. */
+  private _ownGoalClears = 0;
   private readonly cwd: string;
   private readonly telemetry = new TelemetryStore("unknown", "unknown");
   readonly contextUsage = this.telemetry.context;
@@ -553,20 +576,27 @@ export class ClaudeSessionImpl implements AgentSession {
       // Best-effort transcript path for custom sentinels that read history.
       // Triggers a lazy async resolve; returns null until it's cached.
       getTranscriptPath: () => this.peekTranscriptPath(),
-      // Native arm: `/goal <objective>` arms the CLI's Stop-hook sentinel.
-      // Verified against CC 2.1.191: this DOES arm over stream-json stdin, the
-      // Haiku sentinel runs, and goal_status attachments are written — but only
-      // to the on-disk transcript, NOT the live stdout stream. So we tail the
-      // transcript to observe the transitions (startGoalObservation). The
-      // objective is whitespace-collapsed for the single-line slash command;
-      // the controller keeps the original for state.
+      // Native arm: `/goal <objective>` arms the CLI's Stop-hook sentinel. It
+      // has to be the whole message, and keeps its line breaks. The goal_status
+      // attachments go to the on-disk transcript, NOT the live stdout stream, so
+      // we tail the transcript to observe the transitions (startGoalObservation).
+      // Verified against Claude Code 2.1.354.
       armNative: async (objective) => {
-        await this.send(`/goal ${objective.replace(/\s+/g, " ").trim()}`);
+        await this.skipGoalHistory();
+        const turn = await this.send(`/goal ${objective.trim()}`);
+        this._goalCommand = { uuid: turn.uuid, taken: false };
         this.startGoalObservation();
-        return true;
+        return { armed: true, turn };
       },
       clearNative: async () => {
-        await this.send("/goal clear");
+        await this.sendGoalClear();
+        return false; // reported by the controller, see `_ownGoalClears`
+      },
+      // `/goal pause` doesn't exist, and a goal left alone picks up again at the
+      // next message. So the CLI drops it, and it waits here.
+      pauseNative: {
+        kind: "held",
+        pause: async () => { await this.sendGoalClear(); return true; },
       },
     });
     // Wire up stdout line-by-line parsing
@@ -627,6 +657,7 @@ export class ClaudeSessionImpl implements AgentSession {
       turnId,
       trigger,
       commandUuids: new Set(commandUuid ? [commandUuid] : []),
+      quiet: commandUuid !== null && this._quietCommands.delete(commandUuid),
     };
     // The delivery that prompted this turn has been answered by it opening.
     this._pendingDeliveries.clear();
@@ -659,7 +690,10 @@ export class ClaudeSessionImpl implements AgentSession {
 
   /** Attach a coalesced host message to the turn already running. */
   private joinTurn(commandUuid: string): void {
-    this._openTurn?.commandUuids.add(commandUuid);
+    if (this._openTurn) {
+      this._openTurn.commandUuids.add(commandUuid);
+      if (!this._quietCommands.delete(commandUuid)) this._openTurn.quiet = false;
+    }
     this._outstandingCommands.delete(commandUuid);
   }
 
@@ -672,7 +706,7 @@ export class ClaudeSessionImpl implements AgentSession {
    */
   private closeTurn(
     reason: "result" | "cancelled" | "discarded" | "refused" | "session_closed",
-  ): { turnId: string; trigger: TurnTrigger; commandUuids: Set<string> } | null {
+  ): OpenTurn | null {
     const turn = this.takeOpenTurn();
     this.emitTurnEnd(turn, reason);
     return turn;
@@ -686,7 +720,7 @@ export class ClaudeSessionImpl implements AgentSession {
    * — while `turn_end` must be ordered *after* the `result` that carries the
    * turn's payload.
    */
-  private takeOpenTurn(): { turnId: string; trigger: TurnTrigger; commandUuids: Set<string> } | null {
+  private takeOpenTurn(): OpenTurn | null {
     const turn = this._openTurn;
     this._openTurn = null;
     this._pendingDeliveries.clear();
@@ -695,7 +729,7 @@ export class ClaudeSessionImpl implements AgentSession {
 
   /** Announce a close for a turn already taken. No-op for a null turn. */
   private emitTurnEnd(
-    turn: { turnId: string; trigger: TurnTrigger; commandUuids: Set<string> } | null,
+    turn: OpenTurn | null,
     reason: "result" | "cancelled" | "discarded" | "refused" | "session_closed",
   ): void {
     if (!turn) return;
@@ -837,6 +871,10 @@ export class ClaudeSessionImpl implements AgentSession {
       return { type: "image", source: part.source.type === "base64"
         ? { type: "base64", data: part.source.data, media_type: part.source.mediaType } : part.source };
     });
+    return this.sendContent(content, options);
+  }
+
+  private async sendContent(content: string | Record<string, unknown>[], options?: SendOptions, quiet = false): Promise<SendHandle> {
     if (this._state === "closed") throw new Error("Session is closed");
     if (this._draining) throw new Error("Session is draining — no new sends accepted");
     if (options?.signal?.aborted) return { uuid: randomUUID(), result: Promise.resolve(unsentTurn()) };
@@ -851,6 +889,7 @@ export class ClaudeSessionImpl implements AgentSession {
     // The CLI echoes this back on every `command_lifecycle` record for the
     // message, which is what lets a turn be attributed exactly.
     this._outstandingCommands.add(uuid);
+    if (quiet) this._quietCommands.add(uuid);
 
     // Write user message in stream-json format. `uuid` becomes the queue
     // key the CLI uses for `cancel_async_message`.
@@ -982,6 +1021,14 @@ export class ClaudeSessionImpl implements AgentSession {
 
   setGoal(objective: string, options?: GoalOptions): Promise<SetGoalResult> {
     return this._goals.setGoal(objective, options);
+  }
+
+  pauseGoal(): Promise<PauseGoalResult> {
+    return this._goals.pauseGoal();
+  }
+
+  resumeGoal(): Promise<SetGoalResult> {
+    return this._goals.resumeGoal();
   }
 
   clearGoal(options?: { reason?: "cleared" | "blocked" }): Promise<ClearGoalResult> {
@@ -1184,9 +1231,12 @@ export class ClaudeSessionImpl implements AgentSession {
       const closingTurn = this.takeOpenTurn();
       const batch = this.claimSettlementBatch(closingTurn);
       this._seenResult = true;
+      this.noteGoalRefusal(msg, closingTurn);
+      this._closingQuietly = closingTurn?.quiet === true;
       this.handleStreamMessage(msg);
       // Announced after the result event, so the payload precedes the close.
       this.emitTurnEnd(closingTurn, "result");
+      this._closingQuietly = false;
       void this.handleResult(msg, batch, closingTurn);
       return;
     }
@@ -1901,9 +1951,9 @@ export class ClaudeSessionImpl implements AgentSession {
     const plan = this._plan.observe(enriched);
     // Let the goal engine track native goal_status transitions even when no
     // onEvent handler is attached (keeps getGoal() accurate).
-    this._goals.observe(enriched);
+    const current = this._goals.observe(enriched);
     const cb = this.ctx.onEvent;
-    if (cb) {
+    if (cb && current && !this.isGoalChatter(enriched)) {
       this._eventChain = this._eventChain.then(async () => {
         try { await cb(enriched); } catch { /* swallow */ }
       });
@@ -1936,6 +1986,51 @@ export class ClaudeSessionImpl implements AgentSession {
     setTimeout(tick, 0);
   }
 
+  /** `/goal clear`, as a control call: its reply and its turn are not reported. */
+  private async sendGoalClear(): Promise<void> {
+    this._ownGoalClears++;
+    const forget = (): void => {
+      // The record is written around the time the turn ends. Read past it first.
+      const timer = setTimeout(() => {
+        void this.scanGoalTranscript().catch(() => {}).finally(() => { this._ownGoalClears--; });
+      }, 1_000);
+      timer.unref?.();
+    };
+    const { result } = await this.sendContent("/goal clear", { timeoutSec: 0 }, true);
+    void result.then(forget, forget);
+  }
+
+  /** Start reading the transcript from here: what it says about earlier goals is history. */
+  private async skipGoalHistory(): Promise<void> {
+    if (this._goalPoll) return;
+    const filePath = await this.resolveTranscriptPath();
+    if (!filePath) return;
+    this._goalScanOffset = await stat(filePath).then((file) => file.size, () => this._goalScanOffset);
+  }
+
+  /** What the CLI says about a goal command, rather than what the agent says. */
+  private isGoalChatter(event: StreamEvent): boolean {
+    if (!QUIET_TURN_EVENTS.has(event.type)) return false;
+    if (this._openTurn?.quiet || this._closingQuietly) return true;
+    const command = this._goalCommand;
+    if (event.type !== "assistant" || !command || !this._openTurn?.commandUuids.has(command.uuid)) return false;
+    if (obj(event.raw as Record<string, unknown>, "message")["model"] !== "<synthetic>" || !event.text.startsWith("Goal set: ")) return false;
+    command.taken = true;
+    return true;
+  }
+
+  /**
+   * A goal turn that ended without the CLI taking the goal or asking the model
+   * anything was refused, for example because hooks are turned off. Its answer
+   * says why.
+   */
+  private noteGoalRefusal(msg: Record<string, unknown>, turn: OpenTurn | null): void {
+    const command = this._goalCommand;
+    if (!command || !turn?.commandUuids.has(command.uuid)) return;
+    this._goalCommand = null;
+    if (!command.taken && msg["num_turns"] === 0) this._goals.refuseGoal(str(msg, "result") || "Claude did not take the goal");
+  }
+
   private stopGoalObservation(): void {
     if (this._goalPoll) {
       clearInterval(this._goalPoll);
@@ -1947,14 +2042,22 @@ export class ClaudeSessionImpl implements AgentSession {
     if (!this._goalPoll) return; // observation already stopped
     // Stop once the goal is terminal (or was never really native).
     if (!this._goals.isTracking()) { this.stopGoalObservation(); return; }
-    const filePath = await this.resolveTranscriptPath();
-    if (!filePath) return;
-    for await (const { event, offset } of claudeTranscriptOps.read({
-      filePath,
-      fromOffset: this._goalScanOffset,
-    })) {
-      this._goalScanOffset = offset;
-      if (event.type === "goal_status") this.dispatchEvent(event);
+    if (this._goalScanning) return; // one reader, or a line is reported twice
+    this._goalScanning = true;
+    try {
+      const filePath = await this.resolveTranscriptPath();
+      if (!filePath) return;
+      for await (const { event, offset } of claudeTranscriptOps.read({
+        filePath,
+        fromOffset: this._goalScanOffset,
+      })) {
+        this._goalScanOffset = offset;
+        if (event.type !== "goal_status") continue;
+        if (event.status === "cleared" && this._ownGoalClears > 0) continue;
+        this.dispatchEvent(event);
+      }
+    } finally {
+      this._goalScanning = false;
     }
   }
 
@@ -1965,10 +2068,7 @@ export class ClaudeSessionImpl implements AgentSession {
     if (!sessionId || this._transcriptResolving) return null;
     this._transcriptResolving = true;
     try {
-      const found = await claudeTranscriptOps.find({
-        sessionId,
-        cwd: this.cwd,
-      });
+      const found = await locateClaudeTranscript(sessionId, this.cwd, this.ctx.env?.["CLAUDE_CONFIG_DIR"]);
       if (found) this._transcriptPath = found.filePath;
     } catch { /* best effort */ } finally {
       this._transcriptResolving = false;
@@ -1990,10 +2090,7 @@ export class ClaudeSessionImpl implements AgentSession {
   async hydrateGoalFromTranscript(sessionId: string): Promise<void> {
     try {
       if (this.isClosed()) return;
-      const found = await claudeTranscriptOps.find({
-        sessionId,
-        cwd: this.cwd,
-      });
+      const found = await locateClaudeTranscript(sessionId, this.cwd, this.ctx.env?.["CLAUDE_CONFIG_DIR"]);
       if (!found || this.isClosed()) return;
       this._transcriptPath = found.filePath;
       const events: StreamEvent[] = [];
@@ -2003,11 +2100,11 @@ export class ClaudeSessionImpl implements AgentSession {
         endOffset = offset;
         if (event.type === "goal_status") events.push(event);
       }
+      // Start observing from the END of the historical transcript so the poller
+      // surfaces only post-resume transitions (we already hydrated the state).
+      this._goalScanOffset = endOffset;
       const last = latestGoalFromEvents(events);
       if (!this.isClosed() && last && !isTerminalGoalStatus(last.status)) {
-        // Start observing from the END of the historical transcript so the poller
-        // surfaces only post-resume transitions (we already hydrated the state).
-        this._goalScanOffset = endOffset;
         this._goals.hydrate(last);
         this.startGoalObservation();
       }

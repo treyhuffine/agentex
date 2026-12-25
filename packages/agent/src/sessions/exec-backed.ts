@@ -6,6 +6,7 @@ import type {
   ExecutionResult,
   GoalOptions,
   GoalState,
+  PauseGoalResult,
   ProviderCapabilities,
   SendHandle,
   SendOptions,
@@ -153,6 +154,14 @@ class ExecBackedSession implements AgentSession {
 
   setGoal(objective: string, goalOptions?: GoalOptions): Promise<SetGoalResult> {
     return this.goals.setGoal(objective, goalOptions);
+  }
+
+  pauseGoal(): Promise<PauseGoalResult> {
+    return this.goals.pauseGoal();
+  }
+
+  resumeGoal(): Promise<SetGoalResult> {
+    return this.goals.resumeGoal();
   }
 
   clearGoal(clearOptions?: { reason?: "cleared" | "blocked" }): Promise<ClearGoalResult> {

@@ -20,8 +20,13 @@ export interface FakeModel {
   requests: FakeModelRequest[];
   /** Resolves with the first request, past or future, that matches. */
   waitFor(matches: (request: FakeModelRequest) => boolean): Promise<FakeModelRequest>;
-  /** Answer the next request that offers this tool by calling it. */
-  callTool(name: string, input: object): void;
+  /** Answer the next request that offers this tool by calling it. Several wait their turn. With a `namespace`, call it even though it isn't
+   * offered: Codex lists some tools only once the model searches for them. */
+  callTool(name: string, input: object, namespace?: string): void;
+  /** What Claude's goal judge answers, in order. The last one repeats. */
+  judgeGoal(...verdicts: { ok: boolean; reason: string; impossible?: boolean }[]): void;
+  /** Keep the next answer waiting, for a turn whose prompt isn't ours to word. */
+  holdNext(): void;
   /** Let held turns finish. */
   release(): void;
   close(): Promise<void>;
@@ -32,6 +37,8 @@ export interface FakeModelRequest {
   /** The conversation the CLI sent, as JSON, to check what the model could see. */
   conversation: string;
 }
+
+interface FakeToolCall { name: string; input: object; namespace?: string }
 
 const STRUCTURED = { answer: "yes" };
 const STRUCTURED_TOOL = "StructuredOutput";
@@ -45,7 +52,9 @@ export async function startFakeModel(): Promise<FakeModel> {
   let released: () => void = () => {};
   let gate = new Promise<void>((resolve) => { released = resolve; });
   const heldBefore = new Set<string>();
-  let nextTool: { name: string; input: object } | null = null;
+  const nextTools: FakeToolCall[] = [];
+  let verdicts: object[] = [{ ok: true, reason: "done" }];
+  let holdNext = false;
   let count = 0;
 
   const server = createServer((req, res) => void answer(req, res).catch(() => res.destroy()));
@@ -61,19 +70,26 @@ export async function startFakeModel(): Promise<FakeModel> {
     const body = JSON.parse(raw) as Record<string, any>;
     const messages = (body["input"] ?? body["messages"]) as any[];
     const request = { body, conversation: JSON.stringify(messages) };
+    // An unfinished Codex goal starts turns as fast as this answers them.
+    if (requests.length >= 200) { res.writeHead(400); res.end("too many requests for one test file"); return; }
     requests.push(request);
     for (const waiter of waiters) waiter(request);
 
     const id = `fake_${++count}`;
     const tools = JSON.stringify(body["tools"] ?? []);
     const last = messages.at(-1);
-    let tool = tools.includes(`"${STRUCTURED_TOOL}"`) && !/tool_result|"role":"tool"/.test(JSON.stringify(last)) ? { name: STRUCTURED_TOOL, input: STRUCTURED as object } : null;
-    if (nextTool && tools.includes(`"${nextTool.name}"`)) { tool = nextTool; nextTool = null; }
-    const text = body["text"]?.format?.type === "json_schema" ? JSON.stringify(STRUCTURED) : `reply ${count}`;
+    let tool: FakeToolCall | null = tools.includes(`"${STRUCTURED_TOOL}"`) && !/tool_result|"role":"tool"/.test(JSON.stringify(last)) ? { name: STRUCTURED_TOOL, input: STRUCTURED } : null;
+    const offered = nextTools.findIndex((next) => next.namespace || tools.includes(`"${next.name}"`));
+    if (offered >= 0) tool = nextTools.splice(offered, 1)[0]!;
+    const judging = anthropic && /stop.?condition|hook condition|evaluating a (stop )?hook/i.test(JSON.stringify([body["system"] ?? "", last]));
+    const verdict = judging ? (verdicts.length > 1 ? verdicts.shift() : verdicts[0]) : null;
+    const text = verdict ? JSON.stringify(verdict) : body["text"]?.format?.type === "json_schema" ? JSON.stringify(STRUCTURED) : `reply ${count}`;
     // Each HOLD prompt holds one turn. Later requests carry it along as history.
-    const holding = body["stream"] ? (request.conversation.match(/HOLD[\w ]*/g) ?? []).filter((prompt) => !heldBefore.has(prompt)) : [];
+    const holding = body["stream"] && !judging ? (request.conversation.match(/HOLD[\w ]*/g) ?? []).filter((prompt) => !heldBefore.has(prompt)) : [];
+    const held = holdNext && body["stream"] === true && !judging;
+    if (held) holdNext = false;
     const hold = async (tick: () => void) => {
-      if (holding.length === 0) return;
+      if (holding.length === 0 && !held) return;
       const gone = new Promise<void>((resolve) => res.once("close", resolve));
       tick();
       await Promise.race([gate, gone]);
@@ -95,7 +111,7 @@ export async function startFakeModel(): Promise<FakeModel> {
       const delta = (value: string) => event("response.output_text.delta", { item_id: item.id, output_index: 0, content_index: 0, delta: value });
       event("response.created", { response: { id, object: "response", status: "in_progress", output: [] } });
       if (tool) {
-        event("response.output_item.done", { output_index: 0, item: { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name: tool.name, arguments: JSON.stringify(tool.input) } });
+        event("response.output_item.done", { output_index: 0, item: { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name: tool.name, ...(tool.namespace ? { namespace: tool.namespace } : {}), arguments: JSON.stringify(tool.input) } });
       } else {
         event("response.output_item.added", { output_index: 0, item: { ...item, content: [] } });
         await hold(() => delta("holding "));
@@ -135,7 +151,9 @@ export async function startFakeModel(): Promise<FakeModel> {
         waiters.add(waiter);
       });
     },
-    callTool: (name, input) => { nextTool = { name, input }; },
+    callTool: (name, input, namespace) => { nextTools.push({ name, input, ...(namespace ? { namespace } : {}) }); },
+    holdNext: () => { holdNext = true; },
+    judgeGoal: (...next) => { verdicts = next; },
     release: () => { released(); gate = new Promise<void>((resolve) => { released = resolve; }); },
     close: () => new Promise((resolve) => { released(); server.close(() => resolve()); server.closeAllConnections(); }),
   };

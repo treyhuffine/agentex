@@ -1,11 +1,9 @@
 import { TelemetryStore } from "../../telemetry/store.js";
 import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
 import type {
   AttachOptions,
   CatchUpOptions,
   CatchUpYield,
-  FoundTranscript,
   LastTurnStatus,
   SessionAttachment,
   SessionContext,
@@ -20,8 +18,7 @@ import { readJsonlLines } from "../../utils/jsonl-lines.js";
 import { getRuntimeHomeEnvVar } from "../../utils/runtime-homes.js";
 import { claudeSessionCodec } from "./codec.js";
 import {
-  findClaudeTranscriptBySessionId,
-  getClaudeTranscriptPath,
+  locateClaudeTranscript,
   readClaudeTranscript,
 } from "./transcript.js";
 // Heavy-on-heavy is fine: this whole module loads lazily via
@@ -29,48 +26,10 @@ import {
 // `session.ts` itself (spec §5.3 / §9.6).
 import { createClaudeSession } from "./session.js";
 
-async function pathExists(filePath: string): Promise<boolean> {
-  try {
-    await stat(filePath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** Home-dir override derived from `opts.env` (same var the transcript helpers honor). */
 function homeOverride(opts?: AttachOptions): string | undefined {
   const key = getRuntimeHomeEnvVar("claude");
   return key ? opts?.env?.[key] : undefined;
-}
-
-/**
- * Locate a Claude transcript with an optional home override — mirrors
- * `claudeTranscriptOps.find` (cwd fast-path, then session-id scan) but threads
- * `claudeHome` through so `AttachOptions.env` is honored without mutating
- * `process.env`.
- */
-async function locate(
-  sessionId: string,
-  cwd: string | null,
-  claudeHome: string | undefined,
-): Promise<FoundTranscript | null> {
-  if (cwd) {
-    const loc = await getClaudeTranscriptPath({
-      sessionId,
-      cwd,
-      ...(claudeHome ? { claudeHome } : {}),
-    });
-    if (await pathExists(loc.filePath)) {
-      return { filePath: loc.filePath, cwd: loc.canonicalCwd };
-    }
-    // cwd was wrong (session launched in a different worktree) → fall through.
-  }
-  const found = await findClaudeTranscriptBySessionId({
-    sessionId,
-    ...(claudeHome ? { claudeHome } : {}),
-  });
-  return found ? { filePath: found.filePath, cwd: found.cwd } : null;
 }
 
 const EMPTY: AsyncIterable<CatchUpYield> = {
@@ -152,7 +111,7 @@ export async function attachClaudeSession(
   });
 
   // 2. Locate the transcript (honoring opts.env home override).
-  const transcript = await locate(sessionId, cwd, homeOverride(opts));
+  const transcript = await locateClaudeTranscript(sessionId, cwd, homeOverride(opts));
 
   // 3. Classify how the last persisted turn ended.
   let lastTurn: LastTurnStatus = "unknown";
