@@ -1,7 +1,7 @@
 import { observeExecution } from "../../telemetry/integration.js";
 import { applyClaudePlanTools, ClaudePlanTracker } from "./plan.js";
 import { observeServiceTierExecution } from "../../utils/service-tier.js";
-import { prepareClaudeServiceTier } from "./service-tier.js";
+import { claudeNeedsSettings, prepareClaudeSettings } from "./settings.js";
 import * as path from "node:path";
 import type { ExecutionContext, ExecutionResult, StreamEvent } from "../../types.js";
 import { findBinary } from "../../utils/binary.js";
@@ -21,7 +21,7 @@ import { parseClaudeStreamJson, parseStreamLine, isClaudeUnknownSessionError, is
 export function executeClaudeProvider(ctx: ExecutionContext): Promise<ExecutionResult> {
   return observeServiceTierExecution(ctx, async (observed) => {
     const run = (context: ExecutionContext) => observeExecution(context, { context: true, rates: true }, executeClaudeProviderInner);
-    if (observed.config?.serviceTier === undefined || observed.signal?.aborted) return run(observed);
+    if (!claudeNeedsSettings(observed.config) || observed.signal?.aborted) return run(observed);
     let binary;
     try { binary = await findBinary("claude", observed.config.command); }
     catch { return run(observed); } // Preserve the normal binary_not_found result.
@@ -32,7 +32,7 @@ export function executeClaudeProvider(ctx: ExecutionContext): Promise<ExecutionR
     for (const key of endpoint.unset) delete env[key];
     let prepared;
     try {
-      prepared = await prepareClaudeServiceTier(observed.config, observed.model ?? observed.config.model,
+      prepared = await prepareClaudeSettings(observed.config, observed.model ?? observed.config.model,
         binary, observed.cwd ?? process.cwd(), env, observed.signal);
     } catch (error) {
       if (observed.signal?.aborted) return run(observed);
@@ -141,7 +141,7 @@ async function executeClaudeProviderInner(ctx: ExecutionContext): Promise<Execut
       args.push("--dangerously-skip-permissions");
     }
     if (model) args.push("--model", model);
-    if (config.effort) args.push("--effort", claudeEffortFlagValue(config.effort));
+    if (config.effort) args.push("--effort", claudeEffortFlagValue(config.effort, config.ultracode));
     if (config.maxTurns && config.maxTurns > 0) args.push("--max-turns", String(config.maxTurns));
     if (config.instructionsFile) args.push("--append-system-prompt-file", config.instructionsFile);
     if (skillsDir) args.push("--add-dir", skillsDir);

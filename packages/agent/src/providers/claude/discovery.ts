@@ -9,12 +9,19 @@
  *
  *   Efforts are enumerable. `--help` prints the accepted values inline, so the
  *   installed binary names them itself. Values it accepts but omits from help
- *   (`ultracode` today) are recovered by probing the canonical list.
+ *   are recovered by probing the canonical list. `ultracode` is not one of
+ *   them: the flag takes it, but it is a switch on top of the effort.
  *
  *   Models are not enumerable. Probing can only answer "do you know this one?"
  *   for names we already ship, so `CLAUDE_MODEL_CANDIDATES` stays a curated
  *   list. What probing buys is that a name the installed CLI does not know is
  *   dropped instead of offered and silently ignored at run time.
+ *
+ *   Ultracode is reported per model. One more process answers `get_settings`
+ *   for each candidate in turn, with `applied.ultracodeAvailable`: whether
+ *   workflows are on and the model can use it. That field arrived in 2.1.284
+ *   along with Ultracode at any effort, so its absence means the switch isn't
+ *   there to offer.
  *
  * Probes run with `--bare` when the binary supports it. The reason is side
  * effects, not speed: `--bare` skips hooks, LSP, plugin sync, auto-memory, and
@@ -39,8 +46,11 @@ import { runChildProcess } from "../../utils/process.js";
 import { withModelCache } from "../../utils/model-cache.js";
 import { translateEndpoint } from "../../utils/endpoint.js";
 import { serviceTierRuntimeVersion } from "../../utils/service-tier.js";
-import { claudeServiceTiers, claudeSettingsEnv, readClaudeServiceTierSettings } from "./service-tier.js";
-import { CLAUDE_EFFORTS, claudeEffortFlagValue, claudeEffortFromFlagValue } from "./effort.js";
+import { NativeTelemetryRpc } from "../../telemetry/native-rpc.js";
+import { record } from "../../utils/jsonl-lines.js";
+import { claudeServiceTiers, claudeSettingsEnv } from "./service-tier.js";
+import { readClaudeSettings } from "./settings.js";
+import { CLAUDE_EFFORTS, CLAUDE_ULTRACODE_FLAG } from "./effort.js";
 
 /**
  * Tier aliases rather than pinned versions, so each one keeps meaning "the
@@ -84,8 +94,32 @@ export function claudeEffortsFromHelp(output: string): string[] {
   const values = list[1]
     .split(",")
     .map((value) => value.trim().toLowerCase())
-    .filter((value) => /^[a-z][a-z0-9-]*$/.test(value));
-  return [...new Set(values.map(claudeEffortFromFlagValue))];
+    .filter((value) => /^[a-z][a-z0-9-]*$/.test(value) && value !== CLAUDE_ULTRACODE_FLAG);
+  return [...new Set(values)];
+}
+
+/**
+ * Which of `models` can run with Ultracode, as the installed binary reports it.
+ * A model it doesn't answer for is left out, never guessed. Under `--bare` the
+ * aliases switch without a sign-in, so this costs one spawn and no network.
+ */
+async function discoverUltracode(runtime: ProbeRuntime, models: readonly string[]): Promise<Map<string, boolean>> {
+  const found = new Map<string, boolean>();
+  if (!runtime.bare) return found;
+  const rpc = new NativeTelemetryRpc(runtime.resolved.bin, [...runtime.resolved.prefixArgs, "--bare",
+    "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"],
+  runtime.cwd, runtime.env, "claude");
+  try {
+    await rpc.request("initialize", {}, 5000);
+    for (const model of models) {
+      try { await rpc.request("set_model", { model }, 5000); } catch { continue; }
+      const available = record((await rpc.request("get_settings", {}, 5000))["applied"])?.["ultracodeAvailable"];
+      if (typeof available !== "boolean") break;
+      found.set(model, available);
+    }
+  } catch { /* An older or broken runtime offers no switch. */ }
+  finally { await rpc.close(); }
+  return found;
 }
 
 /** Order a discovered set by the canonical ladder, unknown values last. */
@@ -189,14 +223,14 @@ async function discoverEfforts(runtime: ProbeRuntime): Promise<string[]> {
   const unlisted: string[] = CLAUDE_EFFORTS.filter((effort) => !advertised.includes(effort));
   const confirmed = await Promise.all(
     unlisted.map(async (effort) => (
-      await probeFlag(runtime, "--effort", claudeEffortFlagValue(effort)) ? effort : null
+      await probeFlag(runtime, "--effort", effort) ? effort : null
     )),
   );
   return ordered([...advertised, ...confirmed.filter((effort): effort is string => effort !== null)]);
 }
 
 export async function listClaudeModels(options: ListModelsOptions = {}): Promise<ProviderModel[]> {
-  const { settings } = await readClaudeServiceTierSettings(options.config ?? {}, options.cwd ?? process.cwd());
+  const { settings } = await readClaudeSettings(options.config ?? {}, options.cwd ?? process.cwd());
   return withModelCache("claude", { ...options, env: claudeSettingsEnv(buildEnv(options.env), settings) }, options.cacheTtlMs, async () => {
     const runtime = await probeRuntime(options);
     const tierEnv = claudeSettingsEnv(runtime.env, settings);
@@ -205,12 +239,13 @@ export async function listClaudeModels(options: ListModelsOptions = {}): Promise
     if (!await probeMechanismWorks(runtime)) {
       throw new Error("Claude Code model discovery failed: the CLI did not respond as expected to a probe");
     }
-    const [supportedEfforts, recognized, version] = await Promise.all([
+    const [supportedEfforts, recognized, version, ultracode] = await Promise.all([
       discoverEfforts(runtime),
       Promise.all(CLAUDE_MODEL_CANDIDATES.map(async (candidate) => (
         await probeFlag(runtime, "--model", candidate.id) ? candidate : null
       ))),
       serviceTierRuntimeVersion(runtime.resolved, runtime.cwd, runtime.env),
+      discoverUltracode(runtime, CLAUDE_MODEL_CANDIDATES.map((candidate) => candidate.id)),
     ]);
     return recognized
       .filter((candidate): candidate is (typeof CLAUDE_MODEL_CANDIDATES)[number] => candidate !== null)
@@ -222,6 +257,7 @@ export async function listClaudeModels(options: ListModelsOptions = {}): Promise
           description: candidate.description,
           ...(supportedEfforts.length > 0 ? { supportedEfforts } : {}),
           ...(serviceTiers ? { serviceTiers } : {}),
+          ...(ultracode.has(candidate.id) ? { supportsUltracode: ultracode.get(candidate.id) } : {}),
         };
       });
   });

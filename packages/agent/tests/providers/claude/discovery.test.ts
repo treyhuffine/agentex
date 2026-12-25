@@ -1,10 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { claudeEffortsFromHelp } from "../../../src/providers/claude/discovery.js";
-import {
-  CLAUDE_EFFORTS,
-  claudeEffortFlagValue,
-  claudeEffortFromFlagValue,
-} from "../../../src/providers/claude/effort.js";
+import { CLAUDE_EFFORTS, claudeEffortFlagValue } from "../../../src/providers/claude/effort.js";
 
 /** `claude --help` renders the accepted list on a wrapped continuation line. */
 const HELP = [
@@ -18,21 +14,23 @@ const HELP = [
 ].join("\n");
 
 describe("Claude effort vocabulary", () => {
-  it("renames only the rung Claude spells differently", () => {
-    expect(claudeEffortFlagValue("ultra")).toBe("ultracode");
-    expect(claudeEffortFlagValue("xhigh")).toBe("xhigh");
-    expect(claudeEffortFlagValue("max")).toBe("max");
+  it("has no Ultracode rung: it is a switch, not an effort", () => {
+    expect(CLAUDE_EFFORTS.at(-1)).toBe("max");
+    expect(CLAUDE_EFFORTS).not.toContain("ultra");
   });
 
-  it("round-trips the wire value back to the canonical id", () => {
-    for (const effort of CLAUDE_EFFORTS) {
-      expect(claudeEffortFromFlagValue(claudeEffortFlagValue(effort))).toBe(effort);
+  it("sends every effort as it is", () => {
+    for (const effort of [...CLAUDE_EFFORTS, "unheard-of"]) {
+      expect(claudeEffortFlagValue(effort)).toBe(effort);
+      expect(claudeEffortFlagValue(effort, true)).toBe(effort);
     }
   });
 
-  it("leaves an unknown value alone rather than guessing", () => {
-    expect(claudeEffortFlagValue("unheard-of")).toBe("unheard-of");
-    expect(claudeEffortFromFlagValue("unheard-of")).toBe("unheard-of");
+  it.each(["ultra", "ultracode"])("reads %s as xhigh with Ultracode on, until the host says which", (effort) => {
+    expect(claudeEffortFlagValue(effort)).toBe("ultracode");
+    // The flag beats the setting, so an explicit choice sends only the effort.
+    expect(claudeEffortFlagValue(effort, true)).toBe("xhigh");
+    expect(claudeEffortFlagValue(effort, false)).toBe("xhigh");
   });
 });
 
@@ -46,9 +44,9 @@ describe("claudeEffortsFromHelp", () => {
     expect(claudeEffortsFromHelp(HELP)).not.toContain("opus");
   });
 
-  it("translates a wire value the CLI advertises into the canonical id", () => {
-    expect(claudeEffortsFromHelp("  --effort <level>  Effort (low, ultracode)"))
-      .toEqual(["low", "ultra"]);
+  it("leaves out the flag's Ultracode shorthand, which is not an effort", () => {
+    expect(claudeEffortsFromHelp("  --effort <level>  Effort (low, max, ultracode)"))
+      .toEqual(["low", "max"]);
   });
 
   it("surfaces a value newer than this library, since help is real enumeration", () => {

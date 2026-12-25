@@ -2,7 +2,7 @@ import { normalizeTitle, throwIfTitleAborted, type NativeTitleOptions } from "..
 import { readClaudeTitle } from "./titles.js";
 import { TelemetryStore } from "../../telemetry/store.js";
 import { ServiceTierObserver } from "../../utils/service-tier.js";
-import { prepareClaudeServiceTier } from "./service-tier.js";
+import { claudeNeedsSettings, prepareClaudeSettings } from "./settings.js";
 import type { ChildProcess } from "node:child_process";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -142,19 +142,19 @@ export function buildPermissionResponse(
  * which keeps stdin open for multi-turn messages instead of reading a single prompt.
  */
 export async function createClaudeSession(ctx: SessionContext): Promise<AgentSession> {
-  if (ctx.config?.serviceTier === undefined) return createClaudeSessionInner(ctx);
+  if (!claudeNeedsSettings(ctx.config)) return createClaudeSessionInner(ctx);
   const env = buildEnv(ctx.env);
   ensurePathInEnv(env);
   const endpoint = translateEndpoint("claude", ctx.config.endpoint);
   Object.assign(env, endpoint.env);
   for (const key of endpoint.unset) delete env[key];
-  const prepared = await prepareClaudeServiceTier(ctx.config, ctx.config.model,
+  const prepared = await prepareClaudeSettings(ctx.config, ctx.config.model,
     await findBinary("claude", ctx.config.command), ctx.cwd ?? process.cwd(), env, ctx.signal);
   try { return await createClaudeSessionInner({ ...ctx, config: { ...ctx.config, extraArgs: prepared.args } }, prepared.path); }
   catch (error) { await cleanupMcpConfig(prepared.path); throw error; }
 }
 
-async function createClaudeSessionInner(ctx: SessionContext, serviceTierConfigPath: string | null = null): Promise<AgentSession> {
+async function createClaudeSessionInner(ctx: SessionContext, settingsPath: string | null = null): Promise<AgentSession> {
   const cwd = ctx.cwd ?? process.cwd();
   const config = ctx.config ?? {};
 
@@ -223,7 +223,7 @@ async function createClaudeSessionInner(ctx: SessionContext, serviceTierConfigPa
     args.push("--permission-prompt-tool", "stdio");
   }
   if (config.model) args.push("--model", config.model);
-  if (config.effort) args.push("--effort", claudeEffortFlagValue(config.effort));
+  if (config.effort) args.push("--effort", claudeEffortFlagValue(config.effort, config.ultracode));
   if (config.maxTurns && config.maxTurns > 0) args.push("--max-turns", String(config.maxTurns));
   if (config.instructionsFile) args.push("--append-system-prompt-file", config.instructionsFile);
   if (skillsDir) args.push("--add-dir", skillsDir);
@@ -246,7 +246,7 @@ async function createClaudeSessionInner(ctx: SessionContext, serviceTierConfigPa
     throw new Error("Failed to open stdio on Claude process");
   }
 
-  const session = new ClaudeSessionImpl(proc, { ...ctx, cwd }, skillsDir, mcpConfigPath, serviceTierConfigPath);
+  const session = new ClaudeSessionImpl(proc, { ...ctx, cwd }, skillsDir, mcpConfigPath, settingsPath);
 
   // Wire up AbortSignal to close the session
   if (ctx.signal) {
@@ -445,7 +445,7 @@ export class ClaudeSessionImpl implements AgentSession {
     private readonly ctx: SessionContext,
     private readonly skillsDir: string | null,
     private readonly mcpConfigPath: string | null = null,
-    private readonly serviceTierConfigPath: string | null = null,
+    private readonly settingsPath: string | null = null,
   ) {
     this.speed = new ServiceTierObserver(ctx.config?.serviceTier);
     this.cwd = ctx.cwd ?? process.cwd();
@@ -537,7 +537,7 @@ export class ClaudeSessionImpl implements AgentSession {
     });
 
     proc.on("exit", (code, signal) => {
-      void this.cleanupServiceTier();
+      void this.cleanupSettings();
       if (this._state !== "closed") {
         this.telemetry.close();
         this._state = "closed";
@@ -549,7 +549,7 @@ export class ClaudeSessionImpl implements AgentSession {
     });
 
     proc.on("error", (err) => {
-      void this.cleanupServiceTier();
+      void this.cleanupSettings();
       if (this._state !== "closed") {
         this.telemetry.close();
         this._state = "closed";
@@ -1020,7 +1020,7 @@ export class ClaudeSessionImpl implements AgentSession {
 
   close(): Promise<void> {
     if (this._closePromise) return this._closePromise;
-    if (this._state === "closed") return this.cleanupServiceTier();
+    if (this._state === "closed") return this.cleanupSettings();
     return this._closePromise = this.closeTransport();
   }
 
@@ -1060,12 +1060,12 @@ export class ClaudeSessionImpl implements AgentSession {
       await cleanupSkillsDir(this.skillsDir);
     }
     await cleanupMcpConfig(this.mcpConfigPath);
-    await this.cleanupServiceTier();
+    await this.cleanupSettings();
   }
 
-  private serviceTierCleanup?: Promise<void>;
-  private cleanupServiceTier(): Promise<void> {
-    return this.serviceTierCleanup ??= cleanupMcpConfig(this.serviceTierConfigPath);
+  private settingsCleanup?: Promise<void>;
+  private cleanupSettings(): Promise<void> {
+    return this.settingsCleanup ??= cleanupMcpConfig(this.settingsPath);
   }
 
   // -------------------------------------------------------------------------

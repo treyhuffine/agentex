@@ -132,6 +132,8 @@ export interface ProviderCapabilities {
   modelVariants?: boolean;
   /** Accepts config.serviceTier. Runtime/model/account availability is separate. */
   serviceTiers?: boolean;
+  /** Accepts config.ultracode. Model availability is on `ProviderModel`. */
+  ultracode?: boolean;
   /** The provider can surface interactive permission requests. */
   permissionRequests?: boolean;
   /** The provider can surface structured questions. */
@@ -730,6 +732,14 @@ export interface ProviderConfig {
    * not to individual sends. Unsupported choices throw before inference.
    * Raw speed settings in extraArgs must agree with this field. */
   serviceTier?: string;
+  /** Claude Code's Ultracode: it plans and runs workflows of subagents by
+   * itself, at whichever `effort` the session uses. A switch, not an effort.
+   * `false` turns it off even where native settings turn it on; omission
+   * inherits them. Applied on exec/session start/resume. `true` needs Claude
+   * Code 2.1.284+ and throws `UltracodeConfigurationError` before inference
+   * without it. A model that can't use it (`ProviderModel.supportsUltracode`)
+   * runs normally. Other providers ignore it. */
+  ultracode?: boolean;
   /** Behavior when a host does not provide or loses its input callback. */
   unattendedPermissionPolicy?: "allow" | "deny";
   /** Deadline for a host to answer an observed permission or question. Default 300s. */
@@ -1786,6 +1796,14 @@ export class ServiceTierConfigurationError extends Error {
   }
 }
 
+/** An explicit `ultracode` the installed Claude Code can't honor, detected before inference. */
+export class UltracodeConfigurationError extends Error {
+  constructor(readonly code: "unsupported_runtime" | "conflicting_settings", message: string) {
+    super(message);
+    this.name = "UltracodeConfigurationError";
+  }
+}
+
 export interface ProviderModel {
   /** Omitted means discovery could not determine supported tiers. */
   serviceTiers?: ProviderServiceTier[];
@@ -1805,6 +1823,9 @@ export interface ProviderModel {
   }>;
   supportedEfforts?: string[];
   defaultEffort?: string;
+  /** Whether `config.ultracode` can take effect on this model, as the installed
+   * Claude Code reports it. Omitted when it doesn't say. */
+  supportsUltracode?: boolean;
   contextWindow?: number;
   maxOutputTokens?: number;
   inputCostPerMillion?: number;
