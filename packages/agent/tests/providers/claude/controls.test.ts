@@ -176,8 +176,8 @@ describe("Claude live controls", () => {
 
   it.each([true, false])("keeps Ultracode as the session was started when the effort changes: %s", async (ultracode) => {
     const { session, requests, reply } = makeSession({ config: { ultracode } });
-    for (const effort of ["low", "max", "ultra"]) { const changed = session.controls.reconfigure({ effort }); reply(); expect(await changed).toMatchObject({ status: "ok" }); }
-    expect(requests()).toEqual(["low", "max", "xhigh"].map(effortLevel => ({ subtype: "apply_flag_settings", settings: { effortLevel, ultracode } })));
+    for (const effort of ["low", "max", "ultra", "ultracode"]) { const changed = session.controls.reconfigure({ effort }); reply(); expect(await changed).toMatchObject({ status: "ok" }); }
+    expect(requests()).toEqual(["low", "max", "xhigh", "xhigh"].map(effortLevel => ({ subtype: "apply_flag_settings", settings: { effortLevel, ultracode } })));
     await session.close();
   });
 
