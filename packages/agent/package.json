@@ -1,6 +1,6 @@
 {
   "name": "@agentex/agent",
-  "version": "0.0.61",
+  "version": "0.0.62",
   "description": "Programmatic execution of AI coding agents including Claude Code, Codex, Cursor, OpenCode, and Antigravity",
   "repository": {
     "type": "git",
@@ -47,6 +47,7 @@
     "smoke:mock": "tsx scripts/smoke.ts --mock",
     "smoke:concurrent": "tsx scripts/concurrent-smoke.ts",
     "smoke:service-tiers": "tsx scripts/smoke-service-tiers.ts",
+    "smoke:ultracode": "tsx scripts/smoke-ultracode.ts",
     "demo:durable": "tsx scripts/durable-session-demo.ts",
     "diagnose:history": "tsx scripts/local-history-diagnostic.ts",
     "list-models": "tsx scripts/list-models.ts"

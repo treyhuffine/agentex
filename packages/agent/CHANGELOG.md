@@ -1,3 +1,11 @@
+## 0.0.62 - Ultracode is a switch, not an effort
+
+- **New `ProviderConfig.ultracode` for Claude.** Since Claude Code 2.1.284, Ultracode runs on top of whichever effort the session uses. agentex only knew it as the effort `ultra`, sent as `--effort ultracode`, which always means `xhigh`: choosing it over `max` lowered the effort, and it couldn't be combined with anything. `ultracode: true` now goes out as a setting beside the chosen `--effort`, for one-shot runs, new sessions and resumes. `false` turns it off even where native settings turn it on. `true` on an older CLI throws `UltracodeConfigurationError` before inference, because those versions ignore the setting below `xhigh`.
+- **`listModels()` reports `supportsUltracode` on each Claude model** and no longer lists `ultra` in `supportedEfforts`. It asks the installed CLI once (`get_settings`, under `--bare`, no sign-in or network), so workflows turned off in the person's settings and models that can't use it both report `false`. A CLI that doesn't say leaves it out.
+- **A saved `effort: "ultra"` keeps working on Claude**, with the same meaning. With `ultracode` set too, it sends `xhigh` and the switch decides. Codex's `ultra` is a real effort level and is unchanged.
+- Fast and Ultracode share one private settings file, merged with the host's own `--settings`. New `capabilities.ultracode`, also in the runtime probe.
+- `pnpm smoke:ultracode` drives the installed Claude Code against a local fake API and checks the effort, speed and Ultracode notice in the request. Verified on 2.1.354, and the version limit on 2.1.283 and 2.1.284.
+
 ## 0.0.61 - Resume long Codex chats
 
 - Codex resumes long chats without returning the entire conversation to Agentex. If a server rejects the new option, Agentex retries the same thread without it. Large replies are read in one pass so a long history no longer exhausts the startup timeout while Agentex reads it.

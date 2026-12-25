@@ -60,6 +60,7 @@ describe("ProviderCapabilities", () => {
       resume: true,
       modelVariants: false,
       serviceTiers: true,
+      ultracode: true,
       permissionRequests: true,
       questionRequests: true,
       strictMcpIsolation: true,

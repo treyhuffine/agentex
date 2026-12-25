@@ -9,6 +9,7 @@ const valueOf = flag => args[args.lastIndexOf(flag) + 1];
 const tierArg = args.find(arg => arg.startsWith('service_tier='));
 const tier = tierArg ? JSON.parse(tierArg.slice(13)) : 'default';
 let turnCount = 0;
+let currentModel;
 if (args.includes('--version')) { console.log(process.env.MOCK_SPEED_VERSION || (claude ? '2.1.305 (Claude Code)' : 'codex-cli 0.163.0')); process.exit(); }
 if (args.includes('--help')) { console.log('--bare\n  --effort <level> (low, medium, high)'); process.exit(); }
 if (args.includes('features')) { console.log(`fast_mode stable ${process.env.MOCK_SPEED_DISABLED !== '1'}\nultrafast_mode stable true`); process.exit(); }
@@ -40,7 +41,12 @@ else if (!claude && args.includes('exec')) {
   createInterface({ input: process.stdin }).on('line', line => {
     const msg = JSON.parse(line); log(msg);
     if (claude) {
-      if (msg.type === 'control_request') write({ type: 'control_response', response: { request_id: msg.request_id, subtype: 'success', response: {} } });
+      const ask = msg.request?.subtype;
+      if (ask === 'set_model') currentModel = msg.request.model;
+      if (ask === 'get_settings') {
+        const available = JSON.parse(process.env.MOCK_ULTRACODE || '{}')[currentModel];
+        write({ type: 'control_response', response: { request_id: msg.request_id, subtype: 'success', response: { applied: { model: currentModel, effort: 'medium', ultracodeAvailable: available } } } });
+      } else if (msg.type === 'control_request') write({ type: 'control_response', response: { request_id: msg.request_id, subtype: 'success', response: {} } });
       else if (msg.type === 'user') emitClaude();
       return;
     }
