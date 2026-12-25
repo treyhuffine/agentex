@@ -174,6 +174,13 @@ describe("Claude live controls", () => {
     await session.close();
   });
 
+  it.each([true, false])("keeps Ultracode as the session was started when the effort changes: %s", async (ultracode) => {
+    const { session, requests, reply } = makeSession({ config: { ultracode } });
+    for (const effort of ["low", "max", "ultra"]) { const changed = session.controls.reconfigure({ effort }); reply(); expect(await changed).toMatchObject({ status: "ok" }); }
+    expect(requests()).toEqual(["low", "max", "xhigh"].map(effortLevel => ({ subtype: "apply_flag_settings", settings: { effortLevel, ultracode } })));
+    await session.close();
+  });
+
   it("tells a refusal from a version that can't, and stops offering the second", async () => {
     const { session, reply } = makeSession();
     const refused = session.controls.reconfigure({ model: "sonnet" });

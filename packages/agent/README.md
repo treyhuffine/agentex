@@ -314,6 +314,7 @@ interface ProviderConfig {
   modelVariant?: string;            // OpenCode variant that isn't an effort level; wins over effort
   effort?: string;                  // claude/antigravity: --effort; codex: turn effort override; opencode: the model's variant
   serviceTier?: string;             // codex/claude: inference speed; omit to inherit, "default" for Standard
+  ultracode?: boolean;              // claude 2.1.284+: automatic workflows, on top of any effort; omit to inherit
   unattendedPermissionPolicy?: "allow" | "deny";
   inputRequestTimeoutSec?: number;  // OpenCode permission/question response deadline, default 300
   maxTurns?: number;
@@ -1424,6 +1425,38 @@ await invokeSkill(codexSession, command, {
 ```
 
 AgentEx reads the skill body, substitutes supported argument placeholders, wraps it with skill metadata, and sends the expanded prompt as the turn input. If Codex later exposes native slash dispatch, AgentEx can switch that command's `execution.kind` to `provider-slash` without changing host UI code.
+
+## Ultracode
+
+Claude Code's Ultracode plans and runs workflows of subagents by itself. It is a
+switch on top of the effort, not an effort level, so set both:
+
+```typescript
+await getProvider("claude").execute({
+  prompt: "Audit this module",
+  config: { model: "opus", effort: "max", ultracode: true },
+});
+```
+
+`true` needs Claude Code 2.1.284+ and throws `UltracodeConfigurationError` before
+inference without it. `false` turns Ultracode off even where the person's own
+settings turn it on, and is safe on any version. Omit it to inherit native
+settings. The choice applies when a run or session starts, including on resume.
+Other providers ignore it.
+
+`listModels()` sets `supportsUltracode` on each Claude model, as the installed CLI
+reports it, and omits it when the CLI doesn't say. Offer the switch only when it is
+`true`. On a model that can't use it, Claude Code runs normally.
+
+Before 0.0.62 agentex listed Ultracode as Claude's top effort, `ultra`. A saved
+`effort: "ultra"` still means what it did, `xhigh` with Ultracode on, which is
+weaker than `max`. To move a saved value over, store `effort: "xhigh"` and
+`ultracode: true`. Codex's `ultra` is a real effort level and hasn't changed.
+
+Agentex passes the switch through the same private `--settings` file as Fast,
+merged with any `--settings` in `extraArgs`. A raw `ultracode` there must agree.
+`pnpm --dir packages/agent smoke:ultracode` checks all of this against the
+installed Claude Code and a local fake API.
 
 ## Inference Speed
 

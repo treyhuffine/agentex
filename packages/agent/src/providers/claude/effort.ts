@@ -1,45 +1,40 @@
 /**
  * Reasoning-effort vocabulary for Claude Code.
  *
- * `ProviderConfig.effort` is one shared scale across providers, but the CLIs
- * do not agree on what to call its top rung: Codex accepts `ultra`, Claude
- * accepts `ultracode`. Translating at the flag boundary keeps that difference
- * out of every caller.
- *
- * This is not cosmetic. `claude --effort ultra` does not fail — it prints a
- * warning to stderr and runs the turn at the session default. An untranslated
- * value is therefore a silent downgrade, indistinguishable at the API surface
- * from having worked.
+ * Ultracode is not on this scale. Since Claude Code 2.1.284 it is a separate
+ * switch that runs on top of whichever effort the session uses, so hosts set
+ * `ProviderConfig.ultracode` and agentex passes it as a setting (see
+ * `settings.ts`). `--effort ultracode` still works, but it always means
+ * `xhigh` with the switch on, which is below `max`.
  */
 
-/** Canonical effort ids, weakest to strongest, in the shared vocabulary. */
-export const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
+/** Effort ids `claude --effort` accepts, weakest to strongest. */
+export const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 
-/** Canonical id -> the token `claude --effort` accepts. Identity when absent. */
-const WIRE_VALUES: Record<string, string> = {
-  ultra: "ultracode",
-};
+/** The flag's shorthand for `xhigh` with Ultracode on. Not an effort level. */
+export const CLAUDE_ULTRACODE_FLAG = "ultracode";
 
-/** The token to pass to `--effort` for a canonical effort id. */
-export function claudeEffortFlagValue(effort: string): string {
-  return WIRE_VALUES[effort] ?? effort;
-}
-
-/** Inverse of `claudeEffortFlagValue`, for reading a CLI-advertised list. */
-export function claudeEffortFromFlagValue(value: string): string {
-  for (const [canonical, wire] of Object.entries(WIRE_VALUES)) {
-    if (wire === value) return canonical;
-  }
-  return value;
+/**
+ * The token to pass to `--effort` for an effort id.
+ *
+ * `ultra` is what agentex called Ultracode while it was on the effort scale.
+ * Hosts still have it saved, and `claude --effort ultra` does not fail: it
+ * warns on stderr and runs at the session default. So it keeps its old
+ * meaning, `xhigh` with Ultracode on. The flag wins over the setting, so with
+ * an explicit `config.ultracode` only the effort half is sent.
+ */
+export function claudeEffortFlagValue(effort: string, ultracode?: boolean): string {
+  if (effort !== "ultra") return effort;
+  return ultracode === undefined ? CLAUDE_ULTRACODE_FLAG : "xhigh";
 }
 
 /**
- * The same choice as live settings, or null for a level only a restart can set.
- * Ultra is `xhigh` with ultracode on. Every other level turns ultracode off, or
- * leaving ultra would keep it.
+ * The same choice as live settings, or null for a level Claude doesn't have.
+ * A new `effortLevel` on its own switches Ultracode off, so the switch goes
+ * with it and stays as the session was started. Without `config.ultracode`,
+ * the old `ultra` is `xhigh` with Ultracode on, and any other level leaves it.
  */
-export function claudeEffortSettings(effort: string): { effortLevel: string; ultracode: boolean } | null {
-  const canonical = claudeEffortFromFlagValue(effort);
-  if (!(CLAUDE_EFFORTS as readonly string[]).includes(canonical)) return null;
-  return canonical === "ultra" ? { effortLevel: "xhigh", ultracode: true } : { effortLevel: canonical, ultracode: false };
+export function claudeEffortSettings(effort: string, ultracode?: boolean): { effortLevel: string; ultracode: boolean } | null {
+  if (effort === "ultra") return { effortLevel: "xhigh", ultracode: ultracode ?? true };
+  return (CLAUDE_EFFORTS as readonly string[]).includes(effort) ? { effortLevel: effort, ultracode: ultracode ?? false } : null;
 }

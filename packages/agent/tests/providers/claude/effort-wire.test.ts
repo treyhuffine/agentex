@@ -27,7 +27,7 @@ describe("Claude --effort wire values", () => {
     // regex that quietly stops matching cannot pass by finding nothing.
     expect(effortArguments('args.push("--effort", config.effort);')).toEqual(["config.effort"]);
     expect(effortArguments('args.push("--effort", config.effort);').every(translated)).toBe(false);
-    expect(effortArguments('args.push("--effort", claudeEffortFlagValue(config.effort));')
+    expect(effortArguments('args.push("--effort", claudeEffortFlagValue(config.effort, config.ultracode));')
       .every(translated)).toBe(true);
   });
 

@@ -148,7 +148,7 @@ export {
 } from "./utils/skill-commands.js";
 
 // Types
-export { OpenCodeEffortWithoutModelError, OpenCodeMcpIsolationError, ServiceTierConfigurationError } from "./types.js";
+export { OpenCodeEffortWithoutModelError, OpenCodeMcpIsolationError, ServiceTierConfigurationError, UltracodeConfigurationError } from "./types.js";
 
 export type {
   ProviderModule,
