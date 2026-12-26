@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
-import { ControlFailure, controlFailureResult } from "../../control-plane.js";
+import { ControlFailure, controlFailureResult, nativeRefusal } from "../../control-plane.js";
 import { findTurn, nothingBefore, type Conversation, type ConversationAdapter, type ConversationContext, type ConversationTurn } from "../../conversations.js";
+import { normalizeCodexGoalStatus } from "../../goals/normalize.js";
 import { NativeTelemetryError, NativeTelemetryRpc } from "../../telemetry/native-rpc.js";
 import { findBinary } from "../../utils/binary.js";
 import { translateEndpoint } from "../../utils/endpoint.js";
@@ -94,6 +95,9 @@ async function withAppServer<T>(ctx: ConversationContext, run: (request: CodexRe
   } finally { await rpc.close(); }
 }
 
+/** Codex's own words for goals turned off in its settings. */
+const GOALS_OFF = /goals? (?:feature )?(?:is|are) (?:disabled|not enabled)/i;
+
 const tooOld = () => new ControlFailure({ status: "unsupported", reason: "This Codex version can't do that with a saved conversation. Update the Codex CLI" });
 
 export const codexConversations: ConversationAdapter = {
@@ -116,14 +120,15 @@ export const codexConversations: ConversationAdapter = {
       cwd ??= text(conversation.thread["cwd"]) || undefined;
     }
     if (!conversations.deferGoalContinuation) {
+      // Unless Codex says there's no goal, or that it has no goals at all, there
+      // may be one, and the copy would start on it.
       const saved = await request("thread/goal/get", { threadId: sessionId }).catch((error: unknown): Record<string, unknown> => {
-        // Refused, Codex has no goals or has them turned off. With no answer
-        // there may be one, and the copy would start on it.
-        if (error instanceof ControlFailure) return {};
+        if (error instanceof ControlFailure && (error.result.status === "unsupported" || GOALS_OFF.test(error.message))) return { goal: null };
         throw new ControlFailure(controlFailureResult(error, false));
       });
       const goal = record(saved["goal"]);
-      if (goal?.["status"] === "active") throw new ControlFailure({ status: "unsupported", reason: "This Codex version would start working on the goal as soon as it's forked" });
+      if (!goal && saved["goal"] !== null) throw nativeRefusal("Codex didn't say whether the conversation has a goal");
+      if (goal && normalizeCodexGoalStatus(text(goal["status"])).status === "active") throw new ControlFailure({ status: "unsupported", reason: "This Codex version would start working on the goal as soon as it's forked" });
     }
     const forked = await request("thread/fork", {
       threadId: sessionId, excludeTurns: true,

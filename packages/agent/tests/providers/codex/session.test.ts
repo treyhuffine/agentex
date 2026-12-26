@@ -1956,6 +1956,55 @@ describe("CodexSession — turns Codex starts, and goals", () => {
     expect(flow()).toEqual(["turn_start own-turn", "result own-turn", "turn_end own-turn"]);
   });
 
+  it("gives a message sent right after Stop a turn of its own", async () => {
+    let turns = 0;
+    const { session, writes, started, completed } = await open({ "turn/start": () => ({ turn: { id: `sent-${++turns}`, status: "inProgress" } }) });
+    started("own-turn");
+    // Codex says it stopped, and only then that the turn is over.
+    await session.interrupt();
+    const [one, two] = [session.send("Something else"), session.send("And this")];
+    await tick();
+    expect(methodsWritten(writes)).not.toContain("turn/start");
+    completed("own-turn", "interrupted");
+    const sent = await one;
+    const { result } = await two;
+    expect(writesFor(writes, "turn/start").map((write) => (write["params"] as { input: { text: string }[] }).input[0]!.text)).toEqual(["Something else", "And this"]);
+    completed("sent-1");
+    expect(await sent.result).toMatchObject({ status: "completed", conversationTurnId: "sent-1" });
+    expect(await result).toMatchObject({ status: "completed", conversationTurnId: "sent-1" });
+  });
+
+  it("puts a message into the running turn when its stop was refused", async () => {
+    let refuse!: () => void;
+    const { session, writes, started, completed } = await open({
+      "turn/start": () => ({ turn: { id: "own-turn", status: "inProgress" } }),
+      "turn/interrupt": () => new Promise((resolve) => { refuse = () => resolve(new RpcError(-32600, "not now")); }),
+    });
+    started("own-turn");
+    const stopping = session.interrupt();
+    const sending = session.send("by the way");
+    await tick();
+    expect(methodsWritten(writes)).not.toContain("turn/start");
+    refuse();
+    await expect(stopping).rejects.toThrow("not now");
+    const { result } = await sending;
+    completed("own-turn");
+    expect(await result).toMatchObject({ status: "completed", conversationTurnId: "own-turn" });
+  });
+
+  it("still sends when the end of a stopped turn never comes", async () => {
+    const { session, writes, started } = await open();
+    started("own-turn");
+    await session.interrupt();
+    vi.useFakeTimers();
+    try {
+      const sending = session.send("Something else");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await sending;
+    } finally { vi.useRealTimers(); }
+    expect(writesFor(writes, "turn/start")).toHaveLength(1);
+  });
+
   it("closes the turn when the process goes away", async () => {
     const { proc, events, started } = await open();
     started("own-turn");
@@ -2243,6 +2292,42 @@ describe("CodexSession — handshake resume", () => {
     );
     await session.handshake();
     expect(session.getGoal()).toBeNull();
+  });
+
+  describe("a goal Codex didn't answer about", () => {
+    const reopen = async (answer: () => Record<string, unknown> | RpcError) => {
+      const { proc, writes } = makeRpcProc({
+        initialize: () => ({}),
+        "thread/resume": (params) => ({ thread: { id: params["threadId"] } }),
+        "thread/goal/get": answer,
+        "thread/goal/clear": () => ({ cleared: true }),
+      });
+      const session = new CodexSessionImpl(proc, { sessionParams: { sessionId: "thr_existing" } }, "/tmp", "test-model", null);
+      await session.handshake();
+      expect(session.getGoal()).toBeNull();
+      return { session, writes };
+    };
+
+    it("asks again before it clears one", async () => {
+      let asked = 0;
+      const { session, writes } = await reopen(() => ++asked === 1 ? new RpcError(-32603, "database is locked") : { goal: { objective: "ship it", status: "active" } });
+      expect(await session.clearGoal()).toEqual({ cleared: true });
+      expect(methodsWritten(writes).slice(-2)).toEqual(["thread/goal/get", "thread/goal/clear"]);
+      expect(session.getGoal()).toMatchObject({ objective: "ship it", status: "cleared" });
+    });
+
+    it("doesn't pass off silence as no goal", async () => {
+      const { session, writes } = await reopen(() => new RpcError(-32603, "database is locked"));
+      await expect(session.clearGoal()).rejects.toThrow("didn't say whether this conversation has a goal");
+      await expect(session.pauseGoal()).rejects.toThrow("didn't say");
+      expect(methodsWritten(writes)).not.toContain("thread/goal/clear");
+    });
+
+    it("takes a refusal for its answer: no goals here", async () => {
+      const { session, writes } = await reopen(() => new RpcError(-32600, "goals feature is disabled"));
+      expect(await session.clearGoal()).toEqual({ cleared: false });
+      expect(writesFor(writes, "thread/goal/get")).toHaveLength(1);
+    });
   });
 
   it("recovers the resume id from the thread_id alias", async () => {

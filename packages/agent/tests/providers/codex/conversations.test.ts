@@ -56,11 +56,24 @@ describe("Codex conversations", () => {
   });
 
   it("on an older version, forks only when it knows no goal is on", async () => {
-    const off = await peer({ old: true, refuse: { "thread/goal/get": "goals feature is disabled" } });
-    expect(await conversations.fork("saved", { kind: "latest" }, off.ctx)).toMatchObject({ status: "ok" });
-    const unknown = await peer({ old: true, break: "thread/goal/get" });
-    expect(await conversations.fork("saved", { kind: "latest" }, unknown.ctx)).toMatchObject({ status: "failed", reason: "database is locked", mayHaveApplied: false });
-    expect(await unknown.sent("thread/fork")).toEqual([]);
+    for (const none of [
+      { refuse: { "thread/goal/get": "goals feature is disabled" } }, { refuse: { "thread/goal/get": "Method not found" } }, { goal: "paused" }, { goal: "complete" },
+    ]) {
+      const { ctx } = await peer({ old: true, ...none });
+      expect(await conversations.fork("saved", { kind: "latest" }, ctx)).toMatchObject({ status: "ok" });
+    }
+    for (const [unsure, outcome] of [
+      [{ break: "thread/goal/get" }, { status: "failed", reason: "database is locked" }],
+      [{ refuse: { "thread/goal/get": "thread not loaded: saved" } }, { status: "rejected", code: "not_found" }],
+      [{ refuse: { "thread/goal/get": "Invalid request" } }, { status: "failed", reason: "Invalid request" }],
+      [{ goal: "pursuing" }, { status: "unsupported" }],
+      [{ goal: "some new status" }, { status: "unsupported" }],
+      [{ silentAbout: "thread/goal/get" }, { status: "failed", reason: "Codex didn't say whether the conversation has a goal" }],
+    ] as const) {
+      const { ctx, sent } = await peer({ old: true, ...unsure });
+      expect(await conversations.fork("saved", { kind: "latest" }, ctx)).toMatchObject(outcome);
+      expect(await sent("thread/fork")).toEqual([]);
+    }
   });
 
   it("reports what Codex refused, and that nothing changed", async () => {

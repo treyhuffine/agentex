@@ -560,6 +560,17 @@ describe("GoalController", () => {
     });
   });
 
+  it("sets nothing when a held provider can't be reached to take the old goal", async () => {
+    const calls: string[] = [];
+    const { controller, sends } = makeHarness({
+      capability: SENTINEL_CAP, armNative: async (objective) => { calls.push(objective); return true; },
+      pauseNative: { kind: "held", pause: async () => { throw new Error("Session is closed"); } },
+    });
+    await controller.setGoal("first");
+    await expect(controller.setGoal("second", { sentinel: async () => true })).rejects.toThrow("Session is closed");
+    expect({ calls, sends }).toEqual({ calls: ["first"], sends: [] });
+  });
+
   describe("a provider that keeps the goal itself", () => {
     /** Codex: says a goal is cleared without naming it, after it answers. */
     const keeper = (clear: () => Promise<void> = async () => {}) => {
@@ -608,6 +619,21 @@ describe("GoalController", () => {
       expect(controller.getGoal()).toMatchObject({ objective: "new", status: "active" });
       // The next one is about the new goal.
       expect(controller.observe(unnamed)).toBe(true);
+    });
+
+    it.each([
+      ["only recorded", { enforce: "advisory" as const }, true],
+      ["judged here", { sentinel: async () => true }, true],
+      // Codex keeps one goal, so the next one replaces it.
+      ["one of its own", {}, false],
+    ])("takes a goal it had blocked away before one that is %s", async (_what, options, cleared) => {
+      const { controller, events, calls, unnamed } = keeper();
+      controller.observe(parserGoalEvent({ objective: "old", status: "blocked", met: false }));
+      await controller.setGoal("new", options);
+      expect(calls[0]).toBe(cleared ? "clear" : "set new");
+      expect(events.some((event) => event.objective === "old" && event.status === "cleared")).toBe(cleared);
+      if (cleared) expect(controller.observe(unnamed)).toBe(false);
+      expect(controller.getGoal()).toMatchObject({ objective: "new", status: "active" });
     });
 
     it("sets the same goal again in place", async () => {

@@ -199,7 +199,10 @@ export class GoalController {
     this.replaced = null;
     this.expectCleared = false;
     let takeAway: (() => Promise<boolean>) | null = null;
-    const old = this.state && !isTerminalGoalStatus(this.state.status) ? this.state : null;
+    // A blocked goal stays with Codex, which can take it up again. Another goal
+    // given to Codex takes its place, and one kept here doesn't.
+    const leftBlocked = this.state?.status === "blocked" && !wantNative && this.providerOwns() && this.deps.pauseNative?.kind === "provider";
+    const old = this.state && (!isTerminalGoalStatus(this.state.status) || leftBlocked) ? this.state : null;
     if (old) {
       const owned = this.providerOwns() && !this.held;
       const native = this.deps.pauseNative;
@@ -215,7 +218,7 @@ export class GoalController {
         if (gen !== this.generation) return { armed: false, mechanism: this.mechanism() };
         unreported = true;
       }
-      if (this.state && !isTerminalGoalStatus(this.state.status)) {
+      if (this.state && (!isTerminalGoalStatus(this.state.status) || leftBlocked)) {
         this.transition({ objective: old.objective, status: "cleared", met: false, enforced: old.enforced, source: "host" });
         this.expectCleared = unreported;
       }
@@ -231,8 +234,8 @@ export class GoalController {
     this.held = false;
 
     // Claude would hold the running turn for the old goal, and only then look
-    // at the new one.
-    if (takeAway) await safeBool(takeAway());
+    // at the new one. This fails only when Claude can't be reached at all.
+    if (takeAway) await takeAway();
 
     // --- advisory: record only, never gate ---
     if (enforce === "advisory") {

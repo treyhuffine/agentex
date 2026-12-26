@@ -231,6 +231,8 @@ interface CodexBackgroundTaskState {
 
 const BACKGROUND_TASK_POLL_INTERVAL_MS = 2_000;
 const BACKGROUND_TASK_READ_TIMEOUT_MS = 5_000;
+/** How long a message waits for the end of a turn Codex said it stopped. */
+const STOPPED_TURN_MS = 5_000;
 
 /** The app-server answered a request with an error. */
 class CodexRpcError extends Error {
@@ -265,6 +267,9 @@ interface ActiveTurnReady {
   resolve: (turnId: string | null) => void;
   reject: (err: Error) => void;
   settled: boolean;
+  /** Resolves once the turn is over. */
+  over: Promise<void>;
+  end: () => void;
   /** Monotonic id for this turn, used to fence late result delivery. */
   generation: number;
   /** Set while this is a turn Codex started by itself and its end isn't announced. */
@@ -642,6 +647,8 @@ export class CodexSessionImpl implements AgentSession {
 
   /** Session-scoped goal engine (best-effort native thread goal + emulation). */
   private readonly _goals: GoalController;
+  /** Reopened, and Codex hasn't answered whether the conversation has a goal. */
+  private _goalUnread = false;
 
   private readonly telemetry = new TelemetryStore("unknown", "unknown");
   readonly contextUsage = this.telemetry.context;
@@ -891,8 +898,12 @@ export class CodexSessionImpl implements AgentSession {
     // A turn can finish without anyone calling interrupt(). Keep a later
     // process-exit rejection from becoming an unhandled promise rejection.
     void promise.catch(() => {});
+    let end!: () => void;
+    const over = new Promise<void>((resolve) => { end = resolve; });
 
     const ready: ActiveTurnReady = {
+      over,
+      end,
       promise,
       resolve: resolveFn,
       reject: rejectFn,
@@ -972,6 +983,7 @@ export class CodexSessionImpl implements AgentSession {
       if (err) ready.reject(err);
       else ready.resolve(null);
     }
+    ready?.end();
     this.closeOwnTurn(ready, "session_closed");
     this._activeTurnId = null;
     this._activeTurnReady = null;
@@ -983,6 +995,7 @@ export class CodexSessionImpl implements AgentSession {
   private markTurnTerminalObserved(): void {
     this._turnTerminalObserved = true;
     const ready = this._activeTurnReady;
+    ready?.end();
     if (ready && !ready.settled) {
       ready.settled = true;
       ready.resolve(null);
@@ -1411,6 +1424,7 @@ export class CodexSessionImpl implements AgentSession {
     extra: { images?: string[]; outputSchema?: unknown; input?: Record<string, unknown>[] } = {},
   ): Promise<SendHandle> {
     if (this._gate.busy) await this._gate.settled();
+    await this.stoppedTurnIsOver();
     if (this._state === "closed") throw new Error("Session is closed");
     if (this._draining) throw new Error("Session is draining — no new sends accepted");
     if (options?.signal?.aborted) return { uuid: randomUUID(), result: Promise.resolve(unsentTurn()) };
@@ -1514,6 +1528,24 @@ export class CodexSessionImpl implements AgentSession {
   }
 
   /**
+   * A turn being stopped takes no more messages. Codex says it stopped before
+   * it says the turn is over, and a message in between would be given the
+   * stopped turn's result while Codex answers it in a turn of its own. When the
+   * stop is refused, the turn goes on and the message joins it as usual.
+   */
+  private async stoppedTurnIsOver(): Promise<void> {
+    const ready = this._activeTurnReady;
+    const stopping = this._interruptPromise;
+    if (!ready || !stopping || this._turnTerminalObserved) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      ready.over,
+      stopping.then(() => new Promise<void>((resolve) => { timer = setTimeout(resolve, STOPPED_TURN_MS); timer.unref?.(); }), () => {}),
+    ]);
+    clearTimeout(timer);
+  }
+
+  /**
    * Wire up this send's timeout and/or abort signal. On fire, the active turn
    * is interrupted (`turn/interrupt`) and the send settles with `timeout` /
    * `aborted`. No-op when neither a timeout nor a signal applies.
@@ -1610,15 +1642,18 @@ export class CodexSessionImpl implements AgentSession {
     return this._goals.setGoal(objective, options);
   }
 
-  pauseGoal(): Promise<PauseGoalResult> {
+  async pauseGoal(): Promise<PauseGoalResult> {
+    await this.knowGoal();
     return this._goals.pauseGoal();
   }
 
-  resumeGoal(): Promise<SetGoalResult> {
+  async resumeGoal(): Promise<SetGoalResult> {
+    await this.knowGoal();
     return this._goals.resumeGoal();
   }
 
-  clearGoal(options?: { reason?: "cleared" | "blocked" }): Promise<ClearGoalResult> {
+  async clearGoal(options?: { reason?: "cleared" | "blocked" }): Promise<ClearGoalResult> {
+    await this.knowGoal();
     return this._goals.clearGoal(options);
   }
 
@@ -1627,32 +1662,43 @@ export class CodexSessionImpl implements AgentSession {
   }
 
   /**
-   * Best-effort: read the durable thread goal (`thread/goal/get`) and hydrate the
-   * controller so a resumed session reports it. Silently skips when goals are
-   * disabled, the table is absent, or there's no active goal.
+   * Read the thread's saved goal (`thread/goal/get`), so a resumed session
+   * reports it. Codex refuses when goals are off or it's too old for them, and
+   * then there is none. With no answer nobody knows: `getGoal()` stays null, and
+   * `knowGoal` asks again before anything relies on it.
    */
   private async hydrateGoalFromThread(): Promise<void> {
     if (!this._threadId) return;
+    let res: Record<string, unknown>;
     try {
-      const res = await this.goalRpc("thread/goal/get", { threadId: this._threadId });
-      const goal = asObj(res, "goal");
-      if (Object.keys(goal).length === 0) return;
-      const fields = normalizeCodexGoalRecord(goal, "model");
-      // A blocked goal is still the thread's: the host can resume or clear it.
-      if (!fields || (isTerminalGoalStatus(fields.status) && fields.status !== "blocked")) return;
-      const state: GoalState = {
-        objective: fields.objective,
-        status: fields.status,
-        met: fields.met,
-        enforced: fields.enforced,
-        source: fields.source,
-        ...optionalGoalFields(fields),
-        updatedAt: new Date().toISOString(),
-      };
-      this._goals.hydrate(state);
-    } catch {
-      /* goals off / unsupported / no goal — leave getGoal() null */
+      res = await this.goalRpc("thread/goal/get", { threadId: this._threadId });
+    } catch (error) {
+      this._goalUnread = !(error instanceof CodexRpcError) || error.code === -32603;
+      return;
     }
+    this._goalUnread = false;
+    const goal = asObj(res, "goal");
+    if (Object.keys(goal).length === 0) return;
+    const fields = normalizeCodexGoalRecord(goal, "model");
+    // A blocked goal is still the thread's: the host can resume or clear it.
+    if (!fields || (isTerminalGoalStatus(fields.status) && fields.status !== "blocked")) return;
+    const state: GoalState = {
+      objective: fields.objective,
+      status: fields.status,
+      met: fields.met,
+      enforced: fields.enforced,
+      source: fields.source,
+      ...optionalGoalFields(fields),
+      updatedAt: new Date().toISOString(),
+    };
+    this._goals.hydrate(state);
+  }
+
+  /** "No goal" is only an answer once Codex gave one. Throws when it still doesn't. */
+  private async knowGoal(): Promise<void> {
+    if (!this._goalUnread || this._goals.getGoal()) return;
+    await this.hydrateGoalFromThread();
+    if (this._goalUnread && !this._goals.getGoal()) throw new Error("Codex didn't say whether this conversation has a goal");
   }
 
   async interrupt(): Promise<void> {

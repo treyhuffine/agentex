@@ -107,6 +107,36 @@ describe.skipIf(!installed("codex"))("real Codex goals", () => {
     await settled(again.session, "met");
   }, 60_000);
 
+  it("answers a message sent right after a stop in a turn of its own, reopened or not", async () => {
+    const chat = await start();
+    await intoOwnTurn(chat, "NEVERMIND");
+    const sessionId = chat.session.sessionId!;
+    await chat.session.interrupt();
+    model.holdNext();
+    const { result } = await chat.session.send("INSTEADFIRST");
+    await model.waitFor((request) => request.conversation.includes("INSTEADFIRST"));
+    await chat.session.pauseGoal();
+    model.release();
+    expect(await result).toMatchObject({ status: "completed", summary: expect.stringMatching(/^reply/) });
+    await chat.session.resumeGoal();
+    await chat.session.close();
+
+    // Codex goes on with the goal as soon as it's reopened. The host clears it,
+    // stops that turn and sends what the person wrote, with nothing between.
+    model.holdNext();
+    const again = await start({ sessionParams: { sessionId } });
+    await again.saw("turn_start");
+    expect(await again.session.clearGoal()).toEqual({ cleared: true });
+    await again.session.interrupt();
+    const next = await again.session.send("INSTEADSECOND");
+    expect(await next.result).toMatchObject({ status: "completed", summary: expect.stringMatching(/^reply/) });
+    expect(model.requests.at(-1)!.conversation).toContain("INSTEADSECOND");
+    const asked = model.requests.length;
+    await quiet();
+    expect(model.requests.length).toBe(asked);
+    model.release();
+  }, 60_000);
+
   it("takes a message into a turn Codex started, and answers it there", async () => {
     const chat = await start();
     await intoOwnTurn(chat, "JOINGOAL");

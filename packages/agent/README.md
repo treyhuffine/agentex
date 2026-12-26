@@ -801,9 +801,13 @@ Follow `goal_status`, not the first `result`. The work goes on after that turn:
 - **A clear or a pause can go unconfirmed.** `{ cleared: false }` or
   `{ paused: false }` with the goal still in `getGoal()` means the provider may
   still be working toward it. Ask again, or `close()` the session. `setGoal()`
-  throws instead of setting a goal beside one it couldn't take away.
+  throws instead of setting a goal beside one it couldn't take away. Clearing,
+  pausing and resuming throw when Codex never said whether a reopened conversation
+  has a goal. Claude Code confirms nothing: there `true` means it was told, and it
+  drops the goal before the running turn ends.
 - **`interrupt()` reaches the turns Codex starts**, and `controls.activeTurnId`
-  names them.
+  names them. A message sent right after it waits for that turn to end, then
+  starts its own.
 - **A goal that stops short is `blocked`**, and `blockedReason` says why:
   `impossible` (Claude's judge, with its `reason`), `refused` (Claude won't run
   goals here, with `errorMessage`), `budget`, `usage_limit`, `needs_input`,

@@ -346,7 +346,11 @@ export interface SetGoalResult {
 
 /** Outcome of `AgentSession.pauseGoal`. */
 export interface PauseGoalResult {
-  /** True when an active goal is now paused. False when none was, or the provider refused. */
+  /**
+   * True when an active goal is now paused. False when none was, or the provider
+   * refused. Claude Code gives no answer, so there it means the goal is held here
+   * and Claude was told to drop it.
+   */
   paused: boolean;
 }
 
@@ -355,7 +359,8 @@ export interface ClearGoalResult {
   /**
    * True when a goal was cleared. False when there was none, or the provider
    * didn't confirm it: then `getGoal()` still has the goal, and the provider may
-   * still be working toward it.
+   * still be working toward it. Claude Code gives no answer, so there it means
+   * Claude was told to drop it.
    */
   cleared: boolean;
 }
@@ -2229,6 +2234,9 @@ export interface AgentSession {
    * (or "blocked" when `reason: "blocked"`). Resolves `{cleared:false}` when no
    * goal is active, or the provider didn't confirm it. Then `getGoal()` keeps
    * the goal, so ask again, or close the session to be sure nothing goes on.
+   *
+   * Throws when Codex never said whether a reopened conversation has a goal. The
+   * same goes for `pauseGoal()` and `resumeGoal()`.
    */
   clearGoal(options?: { reason?: "cleared" | "blocked" }): Promise<ClearGoalResult>;
 
