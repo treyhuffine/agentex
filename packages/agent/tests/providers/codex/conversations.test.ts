@@ -55,6 +55,14 @@ describe("Codex conversations", () => {
     expect(await working.sent("thread/fork")).toEqual([]);
   });
 
+  it("on an older version, forks only when it knows no goal is on", async () => {
+    const off = await peer({ old: true, refuse: { "thread/goal/get": "goals feature is disabled" } });
+    expect(await conversations.fork("saved", { kind: "latest" }, off.ctx)).toMatchObject({ status: "ok" });
+    const unknown = await peer({ old: true, break: "thread/goal/get" });
+    expect(await conversations.fork("saved", { kind: "latest" }, unknown.ctx)).toMatchObject({ status: "failed", reason: "database is locked", mayHaveApplied: false });
+    expect(await unknown.sent("thread/fork")).toEqual([]);
+  });
+
   it("reports what Codex refused, and that nothing changed", async () => {
     const missing = await peer({ refuse: { "thread/read": "no rollout found for thread id saved" } });
     expect(await conversations.read("saved", missing.ctx)).toMatchObject({ status: "rejected", code: "not_found" });

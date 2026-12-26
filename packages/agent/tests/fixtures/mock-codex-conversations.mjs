@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // A Codex app-server that keeps one saved thread, for the conversation operations.
 // MOCK_CODEX_LOG gets every request. MOCK_CODEX_OPTIONS is JSON:
-// { turns, legacy, goal, old, refuse: { method: message } }
+// { turns, legacy, goal, old, refuse: { method: message }, break: method }
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -41,6 +41,6 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (id === undefined) return;
   if (process.env.MOCK_CODEX_LOG) appendFileSync(process.env.MOCK_CODEX_LOG, `${JSON.stringify({ method, params })}\n`);
   const refusal = options.refuse?.[method];
-  const reply = refusal ? { error: { code: -32600, message: refusal } } : answers[method] ? { result: answers[method](params) } : { error: { code: -32601, message: "Method not found" } };
+  const reply = options.break === method ? { error: { code: -32603, message: "database is locked" } } : refusal ? { error: { code: -32600, message: refusal } } : answers[method] ? { result: answers[method](params) } : { error: { code: -32601, message: "Method not found" } };
   process.stdout.write(`${JSON.stringify({ id, ...reply })}\n`);
 });

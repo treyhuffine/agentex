@@ -76,7 +76,8 @@ export interface GoalControllerDeps {
   /**
    * Native clear (Claude sends `/goal clear`; Codex clears thread state).
    * Resolves false when the provider won't report it as a `goal_status`, so
-   * the controller does.
+   * the controller does. Rejects when the provider didn't confirm it, so it may
+   * still be working toward the goal.
    */
   clearNative?: (reason: "cleared" | "blocked") => Promise<boolean | void>;
   /**
@@ -135,6 +136,8 @@ export class GoalController {
   private held = false;
   /** The goal the last `setGoal` took over from. Its records can still arrive. */
   private replaced: string | null = null;
+  /** The provider has yet to report that goal cleared, which it does without naming it. */
+  private expectCleared = false;
   /** Bumped on every set/clear/pause so a stale in-flight loop cancels itself. */
   private generation = 0;
 
@@ -187,21 +190,36 @@ export class GoalController {
       );
     }
 
-    // Replace any active goal — emit a synthetic `cleared` for the old one.
+    const enforce = options.enforce ?? "provider";
+    const cap = this.deps.capability;
+    const customSentinel = options.sentinel;
+    const wantNative = enforce === "provider" && !customSentinel && !!this.deps.armNative;
+
+    // Replace any active goal: the host hears `cleared` for the old one.
     this.replaced = null;
+    this.expectCleared = false;
     let takeAway: (() => Promise<boolean>) | null = null;
-    if (this.state && !isTerminalGoalStatus(this.state.status)) {
-      const old = this.state.objective;
-      const native = this.providerOwns() && !this.held ? this.deps.pauseNative : undefined;
-      if (native?.kind === "held") takeAway = native.pause;
-      this.transition({
-        objective: this.state.objective,
-        status: "cleared",
-        met: false,
-        enforced: this.state.enforced,
-        source: "host",
-      });
-      if (old !== objective) this.replaced = old;
+    const old = this.state && !isTerminalGoalStatus(this.state.status) ? this.state : null;
+    if (old) {
+      const owned = this.providerOwns() && !this.held;
+      const native = this.deps.pauseNative;
+      let unreported = false;
+      if (owned && native?.kind === "held") takeAway = native.pause;
+      else if (owned && this.deps.clearNative && !(wantNative && old.objective === objective)) {
+        // Codex drops its goal only for another it is given, and would go on
+        // working toward this one if the new goal stays here or can't be set.
+        const gen = ++this.generation;
+        if (!(await this.clearProvider("cleared")).gone) {
+          throw new Error("setGoal: the provider didn't confirm it let go of the goal it has, so the new one wasn't set");
+        }
+        if (gen !== this.generation) return { armed: false, mechanism: this.mechanism() };
+        unreported = true;
+      }
+      if (this.state && !isTerminalGoalStatus(this.state.status)) {
+        this.transition({ objective: old.objective, status: "cleared", met: false, enforced: old.enforced, source: "host" });
+        this.expectCleared = unreported;
+      }
+      if (old.objective !== objective) this.replaced = old.objective;
     }
 
     this.generation++;
@@ -215,10 +233,6 @@ export class GoalController {
     // Claude would hold the running turn for the old goal, and only then look
     // at the new one.
     if (takeAway) await safeBool(takeAway());
-
-    const enforce = options.enforce ?? "provider";
-    const cap = this.deps.capability;
-    const customSentinel = options.sentinel;
 
     // --- advisory: record only, never gate ---
     if (enforce === "advisory") {
@@ -236,7 +250,6 @@ export class GoalController {
     }
 
     // --- native passthrough (default, no custom sentinel) ---
-    const wantNative = enforce === "provider" && !customSentinel && !!this.deps.armNative;
     let turn: SendHandle | undefined;
     if (wantNative) {
       const arm = await this.armNatively(objective, options.message);
@@ -367,14 +380,21 @@ export class GoalController {
     const enforced = this.state.enforced;
     // A held goal is already gone from its provider.
     const wasNative = this.providerOwns() && !this.held;
+    const mode = this.mode;
 
-    this.generation++; // cancel any in-flight emulation loop
+    const gen = ++this.generation; // cancel any in-flight emulation loop
+    this.expectCleared = false;
     this.mode = "idle";
     this.sentinel = null;
     this.held = false;
 
     if (wasNative && this.deps.clearNative) {
-      const reported = await this.deps.clearNative(reason).catch(() => {});
+      const { gone, reported } = await this.clearProvider(reason);
+      if (!gone) {
+        // Kept as it is, so getGoal() stays true and the host can ask again.
+        if (gen === this.generation) this.mode = mode;
+        return { cleared: false };
+      }
       if (reason === "blocked") {
         // Native providers (e.g. Codex) have no host-asserted "blocked" — their
         // clear emits a `cleared` notification. Emit `blocked` synthetically so
@@ -388,7 +408,7 @@ export class GoalController {
           source: "host",
           blockedReason: "needs_input",
         });
-      } else if (reported === false) {
+      } else if (!reported) {
         this.transition({ objective, status: "cleared", met: false, enforced, source: "host" });
       } else {
         // Cleared: rely on the provider's authoritative `cleared` notification;
@@ -428,6 +448,10 @@ export class GoalController {
     if (event.type !== "goal_status") return true;
     const current = this.state;
     if (this.replaced !== null && event.objective === this.replaced) return false;
+    if (this.expectCleared && event.status === "cleared" && !event.objective) {
+      this.expectCleared = false;
+      return false;
+    }
     if (current) {
       const over = isTerminalGoalStatus(event.status);
       const sameGoal = !event.objective || (event.objective === current.objective
@@ -559,6 +583,16 @@ export class GoalController {
       return typeof arm === "boolean" ? { armed: arm } : arm;
     } catch {
       return { armed: false };
+    }
+  }
+
+  /** Have the provider drop its goal. Unless it's `gone`, it may still be working toward it. */
+  private async clearProvider(reason: "cleared" | "blocked"): Promise<{ gone: boolean; reported: boolean }> {
+    try {
+      return { gone: true, reported: (await this.deps.clearNative!(reason)) !== false };
+    } catch {
+      // It can have dropped the goal, and said so, before its answer was lost.
+      return { gone: this.state?.status === "cleared", reported: true };
     }
   }
 

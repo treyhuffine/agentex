@@ -798,6 +798,10 @@ Follow `goal_status`, not the first `result`. The work goes on after that turn:
 - **A person's Stop is `pauseGoal()`, then `interrupt()`.** `interrupt()` ends the
   turn and leaves the goal on. Codex picks it up again as soon as the conversation
   is reopened, and Claude at the next message.
+- **A clear or a pause can go unconfirmed.** `{ cleared: false }` or
+  `{ paused: false }` with the goal still in `getGoal()` means the provider may
+  still be working toward it. Ask again, or `close()` the session. `setGoal()`
+  throws instead of setting a goal beside one it couldn't take away.
 - **`interrupt()` reaches the turns Codex starts**, and `controls.activeTurnId`
   names them.
 - **A goal that stops short is `blocked`**, and `blockedReason` says why:

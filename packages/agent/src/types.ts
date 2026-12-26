@@ -352,7 +352,11 @@ export interface PauseGoalResult {
 
 /** Outcome of `AgentSession.clearGoal`. */
 export interface ClearGoalResult {
-  /** True when an active goal was cleared; false when there was none. */
+  /**
+   * True when a goal was cleared. False when there was none, or the provider
+   * didn't confirm it: then `getGoal()` still has the goal, and the provider may
+   * still be working toward it.
+   */
   cleared: boolean;
 }
 
@@ -2214,15 +2218,17 @@ export interface AgentSession {
    * provider, pass `enforce: "emulate"` (the library drives the loop itself).
    *
    * Setting a goal while one is active replaces it (emits `cleared` then
-   * `active`). `objective` is capped at 4,000 chars to match both native
-   * providers; longer input throws `RangeError`.
+   * `active`). When the provider doesn't confirm it let go of that one, this
+   * throws and the old goal stays. `objective` is capped at 4,000 chars to match
+   * both native providers; longer input throws `RangeError`.
    */
   setGoal(objective: string, options?: GoalOptions): Promise<SetGoalResult>;
 
   /**
    * Abort the active goal early. Emits a `goal_status` with status "cleared"
    * (or "blocked" when `reason: "blocked"`). Resolves `{cleared:false}` when no
-   * goal is active.
+   * goal is active, or the provider didn't confirm it. Then `getGoal()` keeps
+   * the goal, so ask again, or close the session to be sure nothing goes on.
    */
   clearGoal(options?: { reason?: "cleared" | "blocked" }): Promise<ClearGoalResult>;
 

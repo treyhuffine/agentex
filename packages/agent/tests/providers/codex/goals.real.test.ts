@@ -132,6 +132,21 @@ describe.skipIf(!installed("codex"))("real Codex goals", () => {
     expect(chat.goals()).toEqual(["active", "cleared"]);
   }, 60_000);
 
+  it.each([["only recorded", "RECORDED", { enforce: "advisory" as const }], ["judged by the host", "JUDGED", { sentinel: async () => true }]])(
+    "stops working toward a goal when one %s takes its place", async (_what, words, options) => {
+      const chat = await start();
+      await intoOwnTurn(chat, `BEFORE${words}`);
+      const goal = await chat.session.setGoal(words, options);
+      model.release();
+      await goal.turn?.result;
+      await chat.saw("turn_end");
+      const asked = model.requests.length;
+      await quiet();
+      expect(model.requests.length).toBe(asked);
+      expect(chat.session.getGoal()?.objective).toBe(words);
+      expect(chat.goals().slice(0, 3)).toEqual(["active", "cleared", "active"]);
+    }, 60_000);
+
   it("lets a turn Codex started finish before draining, and starts no other", async () => {
     const chat = await start();
     await intoOwnTurn(chat, "DRAINGOAL");

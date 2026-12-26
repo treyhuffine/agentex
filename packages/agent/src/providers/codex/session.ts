@@ -761,7 +761,7 @@ export class CodexSessionImpl implements AgentSession {
       },
       clearNative: async () => {
         if (!this._threadId) return;
-        await this.goalRpc("thread/goal/clear", { threadId: this._threadId }).catch(() => {});
+        await this.goalRpc("thread/goal/clear", { threadId: this._threadId });
       },
       pauseNative: {
         kind: "provider",
@@ -3210,8 +3210,9 @@ export class CodexSessionImpl implements AgentSession {
     this.speed.observe(event);
     this.telemetry.observe(event);
     if (event.type === "background_task" && !this.observeBackgroundTask(event)) return;
-    // Track native goal_status transitions (keeps getGoal() accurate).
-    this._goals.observe(event);
+    // Track native goal_status transitions (keeps getGoal() accurate). One about
+    // a goal that is already behind us isn't news.
+    if (!this._goals.observe(event)) return;
     const cb = this.ctx.onEvent;
     if (!cb) return;
     // Codex emits no native per-event uuid. Where the v2 components exist,

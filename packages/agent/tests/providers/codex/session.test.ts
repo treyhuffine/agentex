@@ -1992,6 +1992,19 @@ describe("CodexSession — turns Codex starts, and goals", () => {
     expect(writesFor(writes, "turn/start")).toHaveLength(1);
   });
 
+  it("keeps a goal Codex didn't confirm it cleared", async () => {
+    let answer: () => unknown = () => new RpcError(-32603, "database is locked");
+    const { session, writes } = await open({ "thread/goal/clear": () => answer() });
+    await session.setGoal("ship it");
+    expect(await session.clearGoal()).toEqual({ cleared: false });
+    expect(session.getGoal()).toMatchObject({ objective: "ship it", status: "active" });
+    await expect(session.setGoal("rest", { enforce: "advisory" })).rejects.toThrow("didn't confirm");
+    answer = () => ({ cleared: true });
+    expect(await session.clearGoal()).toEqual({ cleared: true });
+    expect(session.getGoal()?.status).toBe("cleared");
+    expect(writesFor(writes, "thread/goal/clear")).toHaveLength(3);
+  });
+
   it("doesn't call a message sent mid-turn the turn's answer", async () => {
     const { session, completed } = await open();
     const { result } = await session.send("go");

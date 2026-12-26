@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { ControlFailure } from "../../control-plane.js";
+import { ControlFailure, controlFailureResult } from "../../control-plane.js";
 import { findTurn, nothingBefore, type Conversation, type ConversationAdapter, type ConversationContext, type ConversationTurn } from "../../conversations.js";
 import { NativeTelemetryError, NativeTelemetryRpc } from "../../telemetry/native-rpc.js";
 import { findBinary } from "../../utils/binary.js";
@@ -116,7 +116,13 @@ export const codexConversations: ConversationAdapter = {
       cwd ??= text(conversation.thread["cwd"]) || undefined;
     }
     if (!conversations.deferGoalContinuation) {
-      const goal = record((await request("thread/goal/get", { threadId: sessionId }).catch(() => ({} as Record<string, unknown>)))["goal"]);
+      const saved = await request("thread/goal/get", { threadId: sessionId }).catch((error: unknown): Record<string, unknown> => {
+        // Refused, Codex has no goals or has them turned off. With no answer
+        // there may be one, and the copy would start on it.
+        if (error instanceof ControlFailure) return {};
+        throw new ControlFailure(controlFailureResult(error, false));
+      });
+      const goal = record(saved["goal"]);
       if (goal?.["status"] === "active") throw new ControlFailure({ status: "unsupported", reason: "This Codex version would start working on the goal as soon as it's forked" });
     }
     const forked = await request("thread/fork", {

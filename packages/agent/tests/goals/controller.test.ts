@@ -560,6 +560,74 @@ describe("GoalController", () => {
     });
   });
 
+  describe("a provider that keeps the goal itself", () => {
+    /** Codex: says a goal is cleared without naming it, after it answers. */
+    const keeper = (clear: () => Promise<void> = async () => {}) => {
+      const calls: string[] = [];
+      const harness = makeHarness({
+        capability: MODELTOOLS_CAP,
+        armNative: async (objective) => { calls.push(`set ${objective}`); return true; },
+        clearNative: async () => { calls.push("clear"); await clear(); },
+        pauseNative: { kind: "provider", pause: async () => true, resume: async () => true },
+      });
+      const unnamed = parserGoalEvent({ objective: "", status: "cleared", met: false });
+      return { ...harness, calls, unnamed };
+    };
+
+    it("keeps the goal when the clear isn't confirmed, and clears it when asked again", async () => {
+      let answers = false;
+      const { controller, events, calls } = keeper(async () => { if (!answers) throw new Error("timed out"); });
+      await controller.setGoal("g");
+      expect(await controller.clearGoal()).toEqual({ cleared: false });
+      expect(await controller.clearGoal({ reason: "blocked" })).toEqual({ cleared: false });
+      expect(controller.getGoal()).toMatchObject({ objective: "g", status: "active" });
+      expect(events).toEqual([]);
+      answers = true;
+      expect(await controller.clearGoal()).toEqual({ cleared: true });
+      expect(calls).toEqual(["set g", "clear", "clear", "clear"]);
+    });
+
+    it("counts a goal as cleared when the provider said so and only its answer was lost", async () => {
+      const chat = keeper(async () => { chat.controller.observe(chat.unnamed); throw new Error("timed out"); });
+      await chat.controller.setGoal("g");
+      expect(await chat.controller.clearGoal()).toEqual({ cleared: true });
+    });
+
+    it.each([
+      ["a goal that is only recorded", { enforce: "advisory" as const }],
+      ["a goal with its own judge", { sentinel: async () => true }],
+      ["another of its own", {}],
+    ])("takes the old goal away before %s", async (_what, options) => {
+      const { controller, events, calls, unnamed } = keeper();
+      await controller.setGoal("old");
+      await controller.setGoal("new", options);
+      expect(calls.slice(0, 2)).toEqual(["set old", "clear"]);
+      expect(events[0]).toMatchObject({ objective: "old", status: "cleared" });
+      // Its own word on that comes late, and names no goal.
+      expect(controller.observe(unnamed)).toBe(false);
+      expect(controller.getGoal()).toMatchObject({ objective: "new", status: "active" });
+      // The next one is about the new goal.
+      expect(controller.observe(unnamed)).toBe(true);
+    });
+
+    it("sets the same goal again in place", async () => {
+      const { controller, calls } = keeper();
+      await controller.setGoal("g");
+      await controller.pauseGoal();
+      await controller.setGoal("g");
+      expect(calls).toEqual(["set g", "set g"]);
+    });
+
+    it("sets no new goal while the old one may still be on", async () => {
+      const { controller, sends, calls } = keeper(async () => { throw new Error("timed out"); });
+      await controller.setGoal("old");
+      await expect(controller.setGoal("new", { enforce: "advisory" })).rejects.toThrow("didn't confirm");
+      await expect(controller.setGoal("new")).rejects.toThrow("didn't confirm");
+      expect(controller.getGoal()).toMatchObject({ objective: "old", status: "active" });
+      expect({ sends, calls }).toEqual({ sends: [], calls: ["set old", "clear", "clear"] });
+    });
+  });
+
   describe("default sentinel loop (re-entrancy guard)", () => {
     // A realistic harness: every settled turn re-enters onTurnSettled, exactly
     // like a real session. This exercises the `evaluating` guard against the
