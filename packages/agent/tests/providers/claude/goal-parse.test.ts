@@ -24,13 +24,13 @@ describe("claude parse — goal_status attachment", () => {
     });
   });
 
-  it("met:true → met goal_status event", () => {
+  it("met:true → met goal_status event with the judge's reason", () => {
     const line = JSON.stringify({
       type: "attachment",
-      attachment: { type: "goal_status", met: true, sentinel: true, condition: "done" },
+      attachment: { type: "goal_status", met: true, condition: "done", reason: "all three files exist", iterations: 2, durationMs: 2000, tokens: 8 },
     });
     const events = parseStreamLine(line);
-    expect(events[0]).toMatchObject({ type: "goal_status", status: "met", met: true });
+    expect(events[0]).toMatchObject({ type: "goal_status", status: "met", met: true, reason: "all three files exist", iterations: 2, timeUsedSeconds: 2, tokensUsed: 8 });
   });
 
   it("non-goal attachment falls through to forward-compat unknown", () => {

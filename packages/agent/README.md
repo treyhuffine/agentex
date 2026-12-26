@@ -335,6 +335,7 @@ interface ProviderConfig {
   mode?: string;                    // cursor, antigravity: --mode <mode>; not for plan mode
   modeId?: string;                  // select an operating mode from listModes() (codex/ACP/antigravity)
   planMode?: boolean;               // read-only "plan" mode (claude/codex/cursor/opencode/antigravity)
+  outputSchema?: object;            // JSON Schema for the answer (claude/codex/antigravity, OpenCode 1 sessions); others refuse it
   planTools?: boolean;              // turn on the agent's to-do tool so the session reports `plan` events (claude/codex/opencode)
   workspace?: { strategy: "worktree"; baseBranch?: string; branchName?: string };
 }
@@ -371,6 +372,7 @@ interface ExecutionResult {
   costUsd: number | null;
   model: string | null;
   summary: string | null;
+  structuredOutput?: unknown;       // the parsed answer, when config.outputSchema was set
   sessionParams: Record<string, unknown> | null;
   sessionDisplayId: string | null;
   clearSession: boolean;
@@ -484,11 +486,11 @@ interface BaseStreamEventFields {
 Variants:
 
 - `system` — Session init (`subtype`, `model`, `cwd`, `tools`, `permissionMode`). Claude init events also include `slashCommands?: string[]` and `skills?: string[]` when Claude Code reports them.
-- `assistant` — Text output from the agent (`text`). An optional `phase` tells progress updates from the answer: `"commentary"` is a note written for the user mid-turn (what the agent found, what it will do next), `"final_answer"` is Codex's terminal answer. Codex sets it on its messages. Claude sets `"commentary"` on its progress updates: Claude Code requests `thinking.display: "updates"`, so the notes the model writes between tool calls arrive as thinking blocks with text (the reasoning itself stays empty), and agentex reports them as commentary, live and from saved transcripts. Ordinary Claude text has no phase.
+- `assistant` — Text output from the agent (`text`). An optional `phase` tells progress updates from the answer: `"commentary"` is a note written for the user mid-turn (what the agent found, what it will do next), `"final_answer"` is Codex's terminal answer. Codex sets it on its messages. Claude sets `"commentary"` on its progress updates: Claude Code requests `thinking.display: "updates"`, so the notes the model writes between tool calls arrive as thinking blocks with text (the reasoning itself stays empty), and agentex reports them as commentary, live and from saved transcripts. Ordinary Claude text has no phase. `delivery: "async"` marks a message or a question the agent sent the person in the middle of its work, without ending the turn. Codex does this in Persistent mode, where a turn can stay open for hours, so show it, and notify, without waiting for the turn to end.
 - `assistant_delta` — Incremental assistant text for typewriter UIs (`text`, `blockIndex`, and `phase: "commentary"` for a Claude progress update). Opt-in via `config.includePartialMessages` (claude). Purely additive: the consolidated `assistant` event still fires when the block completes, with a matching `messageId` so you can reconcile optimistic delta text against the durable event.
 - `thinking` — Agent's internal reasoning (`text`, often empty: current Claude and Codex models return none)
 - `thinking_delta` — Incremental thinking text (`text`, `blockIndex`), same flag, best-effort. Current Claude models return no reasoning text (the thinking block is empty, signature only), and their progress updates stream as `assistant_delta` instead. Treat as advisory UI sugar.
-- `tool_call` — Agent invoked a tool (`toolCallId: string | null`, `name`, `input`)
+- `tool_call` — Agent invoked a tool (`toolCallId: string | null`, `name`, `input`). Codex waiting inside a turn is one too: `name: "sleep"`, `input: { duration_ms }`, with its `tool_result` when it wakes.
 - `unknown` — Fallback for unrecognized wire events (`subtype` = the provider's `type` field). Forward-compat access to new CLI events via `raw` without a library update.
 - `tool_result` — Tool returned a result (`toolCallId: string | null`, `toolName: string | null`, `content`, `isError`, `exitCode: number | null`). `toolName` mirrors the matching `tool_call.name` (correlated for you), so you don't need your own `toolCallId → name` cache; null when no preceding `tool_call` was seen on the stream.
 - `rate_limit` — Provider reported rate-limit state (`status`, `limitType`, `resetAt`, `overageStatus`, `isUsingOverage`)
@@ -498,8 +500,9 @@ Variants:
 - `permission_mode` — Permission mode change mid-session (`permissionMode: string`). Claude only, e.g., when the user accepts a plan and the session leaves `plan` mode.
 - `background_task` — Provider-neutral lifecycle for work that can outlive the root turn (`taskId`, `taskType`, `phase`, `status`, `description`, `summary`, `parentTaskId`, `backgrounded`, `toolUseId`, `report`). A terminal task event never settles the root turn.
 - `plan` — The agent's plan (its to-do list) changed (`steps: { id, title, activeTitle, status }[]`, `explanation`). Always the whole current list; keep the latest. See [The agent's plan](#the-agents-plan).
-- `turn_start` — A turn opened (`turnId`, `trigger`). `trigger` is `"send"` when the host dispatched it and `"resume"` when the provider started it on its own — Claude does the latter when a background task's result comes back, opening a turn no `send()` can see. Track "is the agent working" from `turn_start` → `turn_end`, not from your own dispatch. `turnId` is session-local (`turn-1`, `turn-2`, …), not a provider id. `turn_start` deliberately does not name the task behind a `resume`: Claude delivers a task's result and opens the turn as two unlinked records, so with several tasks in flight the pairing is not recoverable from the wire — correlate through `background_task.report` and `toolUseId` instead.
+- `turn_start` — A turn opened (`turnId`, `trigger`). `trigger` is `"send"` when the host dispatched it and `"resume"` when the provider started it on its own: Claude and OpenCode when background work comes back, Codex to carry on with a goal. No `send()` can see those turns. Claude and Antigravity send the event for every turn, so track "is the agent working" from `turn_start` → `turn_end` there. Codex and OpenCode send it only for the turns they start, so count your own `send()` as well. `turnId` is session-local on Claude (`turn-1`, `turn-2`, …) and Codex's own turn id on Codex. `turn_start` deliberately does not name the task behind a `resume`: Claude delivers a task's result and opens the turn as two unlinked records, so with several tasks in flight the pairing is not recoverable from the wire — correlate through `background_task.report` and `toolUseId` instead.
 - `turn_end` — The matching close (`turnId`, `trigger`, `reason`). Exactly one per `turn_start`, carrying the same `turnId`. **Close on this, not on `result`.** `reason: "result"` is a normal completion whose payload arrives as the accompanying `result` event, ordered immediately before this one. `"cancelled" | "discarded" | "refused"` are the CLI's verdicts on a message that opened a turn and produced no result at all, and `"session_closed"` is a turn still open when the session went down. A host pairing `turn_start` with `result` stays busy forever on those four paths.
+- `goal_status` — The session's goal changed, or was checked again (`objective`, `status`, `source`, `blockedReason`, `errorMessage`, `reason`, `startedAt`, `tokensUsed`, `timeUsedSeconds`, `iterations`). Keep the latest. Codex repeats it as its token and time counts move. See [Goals](#goals).
 - `result` — Final result (`text`, `costUsd`, `isError`, `stopReason`, `terminalReason`, `numTurns`, `durationMs`). The outcome payload, not the close signal — see `turn_end`.
 
 Lifecycle events (via `onLifecycle`) report phases: `preparing`, `spawning`, `running`, `waiting_for_input`, `completed`, `cancelled`, `error`.
@@ -577,7 +580,7 @@ await followUp.result;
 await session.close();
 ```
 
-`session.send()` returns a `SendHandle` with a synchronously-available `uuid` and a `result: Promise<TurnResult>`. `TurnResult` carries `summary`, `usage`, `costUsd`, and a `status` of `completed | failed | max_turns | max_budget | aborted | timeout`. Handle elicitations (MCP forms), hook callbacks, and interrupts through the corresponding `SessionContext` callbacks.
+`session.send()` returns a `SendHandle` with a synchronously-available `uuid` and a `result: Promise<TurnResult>`. `TurnResult` carries `summary`, `structuredOutput`, `usage`, `costUsd`, `conversationTurnId` (the saved turn to branch from or revert, on Codex, Claude and OpenCode), and a `status` of `completed | failed | max_turns | max_budget | aborted | timeout`. Handle elicitations (MCP forms), hook callbacks, and interrupts through the corresponding `SessionContext` callbacks.
 
 ### Bounding a turn (timeout / abort)
 
@@ -596,7 +599,7 @@ const handle = await session.send("Long task…", { signal: ac.signal });
 ac.abort();                       // → result resolves with status "aborted"
 ```
 
-`SendOptions.timeoutSec` overrides `ProviderConfig.timeoutSec`, which acts as the session-level default when no per-call value is given. The per-send `signal` is distinct from `SessionContext.signal`: the per-send one ends just that turn, the session-level one closes the whole session. Because a session runs a single underlying agent, a timeout/abort interrupts the active turn — so any concurrent sends coalesced into the same turn end with it.
+`SendOptions.timeoutSec` overrides `ProviderConfig.timeoutSec`, which acts as the session-level default when no per-call value is given. The per-send `signal` is distinct from `SessionContext.signal`: the per-send one ends just that turn, the session-level one closes the whole session. Because a session runs a single underlying agent, a timeout/abort interrupts the active turn — so any concurrent sends coalesced into the same turn end with it. A Claude message still waiting behind another turn is cancelled on its own, and that turn keeps going. A send whose signal is already aborted never reaches the agent.
 
 ### Concurrent send ("type while the agent is working")
 
@@ -609,9 +612,9 @@ const { uuid, result } = await session.send("Run the test suite and fix any fail
 // User decides they want a tweak — no need to wait for the turn to finish.
 await session.send("While you're at it, also add a CHANGELOG entry.");
 
-// Both messages get processed in the same turn (Claude mid-turn drain) or
-// adjacent turns (Codex). Both `result` Promises resolve when the turn ends —
-// they may resolve to the *same* TurnResult if the CLI coalesces them.
+// The second message either joins the running turn (Claude takes it in after a
+// tool), and both `result` Promises resolve to that turn's TurnResult, or it
+// waits for a turn of its own and gets its own answer.
 await result;
 ```
 
@@ -643,7 +646,7 @@ else console.log("Too late — the agent already drained it.");
 
 ### Stopping one background task
 
-A turn can spawn work that outlives it — a backgrounded shell (`next dev`, a test watcher) or an async subagent. For providers with `capabilities.stopTask = true` (Claude only), `session.stopTask(taskId)` kills **one** such task without disturbing the session or its other tasks. This is distinct from `interrupt()` (ends the whole active turn, and can't reach a detached background process) and `close()` (kills the entire session).
+A turn can spawn work that outlives it — a backgrounded shell (`next dev`, a test watcher) or an async subagent. For providers with `capabilities.stopTask = true` (Claude and OpenCode 2), `session.stopTask(taskId)` kills **one** such task without disturbing the session or its other tasks. This is distinct from `interrupt()` (ends the whole active turn, and can't reach a detached background process) and `close()` (kills the entire session).
 
 ```typescript
 // taskId comes from a background-task lifecycle event (see below).
@@ -651,7 +654,7 @@ const { stopped } = await session.stopTask(taskId);
 if (stopped) console.log("Asked the CLI to kill that task.");
 ```
 
-`stopTask()` is always callable. For providers with `stopTask = false` it returns `{ stopped: false }` immediately. For Claude it sends a `stop_task` control_request; the **CLI/harness** owns the process and performs the kill (the model is never in the loop). The acknowledgement carries no payload, so `stopped: true` just means "accepted" — an unknown or already-ended `taskId` (or a closed session) yields `{ stopped: false }`. The task's terminal status arrives asynchronously on the event stream as its next `task_updated` / `task_notification`.
+`stopTask()` is always callable. Where it can't stop one task, it returns `{ stopped: false }`. `sessionControls(session).stopTask()` does the same and says why. For Claude it sends a `stop_task` control_request; the **CLI/harness** owns the process and performs the kill (the model is never in the loop). For OpenCode 2 it cancels the job, after checking that the job belongs to this session. `stopped: true` just means "accepted", and some Claude versions accept a `taskId` they don't know. The task's terminal status arrives on the event stream, as its next `background_task` event.
 
 Claude, Codex, OpenCode 2 and Antigravity advertise
 `capabilities.backgroundTaskEvents = true` and emit a first-class
@@ -766,6 +769,81 @@ builds its list one call at a time, so agentex follows the calls in order and
 reports a change once the call's result confirms it. A subagent's private list
 is not reported, but Claude's Tasks are one list shared with the subagents the
 session starts, so their updates move it too.
+
+### Goals
+
+`setGoal()` gives a session something to finish, and starts work on it.
+
+```typescript
+const goal = await session.setGoal("Every test in packages/agent passes", {
+  message: "Your team's context, then: every test in packages/agent passes", // optional
+});
+await goal.turn?.result;    // the first turn, not the goal
+session.getGoal();          // { objective, status, met, reason, … } | null
+
+await session.pauseGoal();  // keep the goal, stop working toward it
+await session.interrupt();  // and stop the turn that is running
+await session.resumeGoal();
+await session.clearGoal();
+```
+
+Follow `goal_status`, not the first `result`. The work goes on after that turn:
+
+| | How it keeps going | Who decides it is done | Pause |
+|---|---|---|---|
+| Claude | one turn stays open (`/goal`) | a second model, whose verdict is in `reason` | held by the session |
+| Codex | it starts the next turn itself (`turn_start`, `trigger: "resume"`) | the agent | saved with the conversation |
+| Others | agentex sends the next turn | your `sentinel`, or the agent | held by the session |
+
+- **A person's Stop is `pauseGoal()`, then `interrupt()`.** `interrupt()` ends the
+  turn and leaves the goal on. Codex picks it up again as soon as the conversation
+  is reopened, and Claude at the next message.
+- **A clear or a pause can go unconfirmed.** `{ cleared: false }` or
+  `{ paused: false }` with the goal still in `getGoal()` means the provider may
+  still be working toward it. Ask again, or `close()` the session. `setGoal()`
+  throws instead of setting a goal beside one it couldn't take away. Clearing,
+  pausing and resuming throw when Codex never said whether a reopened conversation
+  has a goal. Claude Code confirms nothing: there `true` means it was told, and it
+  drops the goal before the running turn ends.
+- **`interrupt()` reaches the turns Codex starts**, and `controls.activeTurnId`
+  names them. A message sent right after it waits for that turn to end, then
+  starts its own.
+- **A goal that stops short is `blocked`**, and `blockedReason` says why:
+  `impossible` (Claude's judge, with its `reason`), `refused` (Claude won't run
+  goals here, with `errorMessage`), `budget`, `usage_limit`, `needs_input`,
+  `max_iterations` or `sentinel_error`.
+- **After a restart**, a reopened session reports the goal its conversation has.
+  A pause held by the session is gone, so keep the objective and set it again.
+- **Claude takes the objective alone.** It is the `/goal` command, up to 4,000
+  characters, so `message` is left out there.
+- **Codex's Persistent mode is not a goal.** It is an effort, `persistent`, on the
+  models that list it: one turn that stays open, sleeps while it waits, takes your
+  messages as they come and writes back with `delivery: "async"`.
+
+### Read, branch, revert and steer
+
+Read a saved conversation as turns, and copy it up to any of them, by session id and without a live session:
+
+```typescript
+import { providerConversations, sessionControls } from "@agentex/agent";
+
+const conversations = providerConversations(claude);
+const saved = await conversations.read(sessionId, { cwd });
+if (saved.status === "ok") {
+  const turnId = saved.value.turns[0]!.id;
+  const branch = await conversations.fork(sessionId, { kind: "after_turn", turnId }, { cwd });
+}
+```
+
+On a live session, `sessionControls(session)` takes turns back, adds to the turn that is running, changes the model or effort without a restart, and stops background work. `send()` also takes images and an output schema:
+
+```typescript
+const { result } = await session.send({
+  content: [{ type: "text", text: "What is wrong here?" }, { type: "image", source: { type: "base64", mediaType: "image/png", data } }],
+});
+```
+
+Providers differ in what they can do. Each operation uses the provider's own, and answers `unsupported` where there is none. [Native controls](docs/native-controls.md) has the full API and a table of what each provider supports.
 
 ### Graceful shutdown with `drain()`
 
@@ -1500,6 +1578,9 @@ registerProvider(myProvider);
 ### Execution
 - `provider.execute(ctx)` — run a single turn.
 - `provider.createSession?(ctx)` — start a multi-turn session (when `capabilities.sessions`).
+- `providerConversations(provider)` — `read` and `fork` a saved conversation by session id.
+- `sessionControls(session)` — `revert`, `steer`, `reconfigure`, `stopTask` and background processes on a live session.
+- `restartSession(provider, session, ctx, changes)` — reopen the same conversation with other settings.
 - `executeAll(tasks, { cancelOnFailure?, signal? })` — run multiple executions concurrently.
 
 ### Auth

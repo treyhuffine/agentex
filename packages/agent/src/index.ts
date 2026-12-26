@@ -3,6 +3,12 @@ export async function generateTitle(...args: Parameters<typeof import("./titles.
 }
 export type { NativeTitleOptions, FallbackTitleContext, GenerateTitleOptions, GeneratedTitle } from "./titles.js";
 // Functions
+export { sessionControls, restartSession, createSessionControls, UNSUPPORTED_CONTROLS, ControlFailure } from "./control-plane.js";
+export type { ControlResult, ControlCapabilities, ControlHooks, SessionControls, BackgroundProcess, LiveConfiguration, RestartConfiguration, RestartedSession } from "./control-plane.js";
+export { providerConversations, createConversations } from "./conversations.js";
+export type { Conversation, ConversationTurn, ConversationOps, ConversationAdapter, ConversationCapabilities, ConversationContext, ForkPoint } from "./conversations.js";
+export { SessionMessageError } from "./messages.js";
+export type { SessionMessage, MessagePart } from "./messages.js";
 export { getProvider, listProviders, registerProvider } from "./registry.js";
 export {
   defineDerivedProvider,
@@ -214,6 +220,7 @@ export type {
   GoalSource,
   GoalCapability,
   GoalState,
+  PauseGoalResult,
   GoalOptions,
   SetGoalResult,
   ClearGoalResult,
@@ -259,6 +266,7 @@ export {
   isTerminalGoalStatus,
   goalStateFromEvent,
   latestGoalFromEvents,
+  optionalGoalFields,
   normalizeClaudeGoalAttachment,
   normalizeCodexGoalStatus,
   normalizeCodexGoalRecord,
@@ -267,6 +275,7 @@ export {
 } from "./goals/index.js";
 export type {
   GoalControllerDeps,
+  NativeGoalArm,
   GoalStatusEvent,
   NormalizedGoalFields,
 } from "./goals/index.js";

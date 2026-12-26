@@ -1,5 +1,5 @@
 export { GoalController, EMULATED_GOAL_CAPABILITY } from "./controller.js";
-export type { GoalControllerDeps } from "./controller.js";
+export type { GoalControllerDeps, NativeGoalArm } from "./controller.js";
 export {
   GOAL_OBJECTIVE_MAX,
   CODEX_GOAL_TOOLS,
@@ -9,6 +9,7 @@ export {
   normalizeCodexGoalRecord,
   goalStateFromEvent,
   latestGoalFromEvents,
+  optionalGoalFields,
 } from "./normalize.js";
 export type { GoalStatusEvent, NormalizedGoalFields } from "./normalize.js";
 export {

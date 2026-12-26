@@ -139,6 +139,29 @@ describe("executeCodexProvider", () => {
     expect(result.errorCode).toBe("binary_not_found");
   });
 
+  it("hands Codex the output schema as a file, and removes it", async () => {
+    const dumpFile = path.join(os.tmpdir(), `codex-args-${Date.now()}-${Math.random()}.txt`);
+    const run = async (extraArgs: string[] = []) => {
+      const result = await executeCodexProvider(makeCtx({
+        config: { command: MOCK_CODEX, outputSchema: { type: "object" }, extraArgs },
+        env: { MOCK_BEHAVIOR: "success", MOCK_DUMP_ARGS_TO: dumpFile },
+      }));
+      return { result, args: (await fs.readFile(dumpFile, "utf-8")).split("\n").filter((l) => l.length > 0) };
+    };
+    try {
+      const { result, args } = await run();
+      expect(result.status).toBe("completed");
+      const file = args[args.indexOf("--output-schema") + 1]!;
+      expect(path.basename(file)).toBe("schema.json");
+      await expect(fs.access(path.dirname(file))).rejects.toThrow("ENOENT");
+      // The mock answers in prose, so there is no JSON to return.
+      expect(result).not.toHaveProperty("structuredOutput");
+      expect((await run(["--output-schema", "/mine.json"])).args.filter((arg) => arg === "--output-schema")).toHaveLength(1);
+    } finally {
+      await fs.rm(dumpFile, { force: true });
+    }
+  });
+
   it("passes --sandbox read-only when config.planMode is true", async () => {
     const dumpFile = path.join(os.tmpdir(), `codex-args-${Date.now()}-${Math.random()}.txt`);
     try {

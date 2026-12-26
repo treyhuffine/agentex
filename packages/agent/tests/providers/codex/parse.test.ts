@@ -343,6 +343,23 @@ describe("parseCodexStreamLine — v2 JSON-RPC (codex --json app-server)", () =>
     }
   });
 
+  // Recorded from Codex 0.177.3 in Persistent mode.
+  it("v2 sleep is a tool call that lasts as long as the wait", () => {
+    const item = { type: "sleep", id: "call_1", durationMs: 8000 };
+    const parse = (method: string) => parseCodexStreamLine(JSON.stringify({ jsonrpc: "2.0", method, params: { threadId: "t", turnId: "u", item } }));
+    expect(parse("item/started")).toMatchObject({ type: "tool_call", toolCallId: "call_1", name: "sleep", input: { duration_ms: 8000 } });
+    expect(parse("item/completed")).toMatchObject({ type: "tool_result", toolCallId: "call_1", toolName: "sleep", isError: false });
+  });
+
+  it("v2 agentMessage says when it was sent in the middle of the work", () => {
+    const parse = (extra: object) => parseCodexStreamLine(JSON.stringify({
+      jsonrpc: "2.0", method: "item/completed",
+      params: { threadId: "t", turnId: "u", item: { type: "agentMessage", id: "call_1", text: "first note", phase: "final_answer", ...extra } },
+    }));
+    expect(parse({ delivery: "async" })).toMatchObject({ type: "assistant", text: "first note", delivery: "async" });
+    expect(parse({})).not.toHaveProperty("delivery");
+  });
+
   it("v2 agentMessage preserves commentary and omits unknown phases", () => {
     const make = (phase: unknown) => parseCodexStreamLine(JSON.stringify({
       jsonrpc: "2.0",

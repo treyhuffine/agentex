@@ -102,6 +102,7 @@ export async function probeOpenCodeCapabilities(
             ? has("/api/session", "get") && has("/api/session/{sessionID}/message", "get")
             : (has("/experimental/session", "get") || has("/session", "get")) && has("/session/{sessionID}/message", "get"),
         ),
+        conversations: capability(has(isV2 ? "/api/session/{sessionID}/fork" : "/session/{sessionID}/fork", "post")),
         planMode: capability(agents.some((value) => {
           const agent = rec(value);
           return agent["name"] === "plan" || agent["id"] === "plan";

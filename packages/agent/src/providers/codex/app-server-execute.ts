@@ -244,6 +244,7 @@ export async function executeCodexOnAppServer(ctx: ExecutionContext, run: CodexA
       costUsd: turn.costUsd,
       model,
       summary: turn.summary,
+      ...(turn.structuredOutput !== undefined ? { structuredOutput: turn.structuredOutput } : {}),
     };
     if (stoppedBy) return finish({ ...shared, ...stopped() });
     const status: ExecutionStatus = turn.status === "max_turns" || turn.status === "max_budget" ? "failed" : turn.status;

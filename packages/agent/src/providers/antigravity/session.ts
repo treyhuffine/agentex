@@ -1,3 +1,6 @@
+import { createSessionControls, stopTaskWith, type SessionControls } from "../../control-plane.js";
+import { checkMessage, messageText, unsentTurn, type SessionMessage } from "../../messages.js";
+import { agyControlCapabilities } from "./capabilities.js";
 import { unsupportedSessionTelemetry } from "../../telemetry/integration.js";
 import type {
   AgentSession,
@@ -5,6 +8,7 @@ import type {
   ClearGoalResult,
   GoalOptions,
   GoalState,
+  PauseGoalResult,
   SendHandle,
   SendOptions,
   SessionContext,
@@ -33,7 +37,7 @@ import {
   classifyAgyFailure,
   mapAgyTurnStatus,
 } from "./parse.js";
-import { AGY_SIGN_IN_MESSAGE, buildAgyArgs, findAgyBinary, readAgyResumeId } from "./runtime.js";
+import { AGY_SIGN_IN_MESSAGE, assertAgyStructuredOutput, buildAgyArgs, findAgyBinary, readAgyResumeId } from "./runtime.js";
 import { cleanupAgySkills, prepareAgySkills, type AgySkills } from "./skills.js";
 
 interface ActiveTurn {
@@ -49,6 +53,7 @@ interface ActiveTurn {
  */
 export async function createAntigravitySession(ctx: SessionContext): Promise<AgentSession> {
   const binary = await findAgyBinary(ctx);
+  await assertAgyStructuredOutput(binary, ctx);
   const config = ctx.config ?? {};
   const instructions = await resolveInstructions(config.instructionsFile);
   let skills: AgySkills | null = null;
@@ -67,6 +72,7 @@ export async function createAntigravitySession(ctx: SessionContext): Promise<Age
  * `send()` starts a new one on the same conversation with `--conversation`.
  */
 class AntigravitySession implements AgentSession {
+  readonly controls: SessionControls = createSessionControls(this, agyControlCapabilities);
   private _state: SessionState = "idle";
   private conversationId: string | null;
   private connection: AgyConnection | null = null;
@@ -125,12 +131,14 @@ class AntigravitySession implements AgentSession {
     return this._state;
   }
 
-  async send(message: string, options?: SendOptions): Promise<SendHandle> {
+  async send(input: string | SessionMessage, options?: SendOptions): Promise<SendHandle> {
+    const message = messageText(checkMessage(input, this.controls.capabilities));
     if (this._state === "closed") throw new Error("Session is closed");
     if (this.draining) throw new Error("Session is draining — no new sends accepted");
     if (this.active) {
       throw new Error("Antigravity session is busy — a turn is already in progress (concurrentSend not supported)");
     }
+    if (options?.signal?.aborted) return { uuid: uuidv7(), result: Promise.resolve(unsentTurn()) };
 
     const uuid = uuidv7();
     const turnId = uuidv7();
@@ -294,13 +302,14 @@ class AntigravitySession implements AgentSession {
     if (result) {
       const status = mapAgyTurnStatus(result.status);
       if (status === "completed") {
-        return { summary: result.response.trim() || null, ...this.usageOf(outcome), costUsd: null, status, errorCode: null, errorMessage: null };
+        return { summary: result.response.trim() || null, ...this.usageOf(outcome), ...(result.structuredOutput !== undefined ? { structuredOutput: result.structuredOutput } : {}), costUsd: null, status, errorCode: null, errorMessage: null };
       }
       const errorCode = status === "aborted"
         ? "aborted"
         : outcome.authRequired ? "auth_required" : classifyAgyFailure(result, outcome.agyError);
       return {
         summary: result.response.trim() || null,
+        ...(result.structuredOutput !== undefined ? { structuredOutput: result.structuredOutput } : {}),
         ...this.usageOf(outcome),
         costUsd: null,
         status,
@@ -364,12 +373,20 @@ class AntigravitySession implements AgentSession {
     return { cancelled: false };
   }
 
-  async stopTask(_taskId: string): Promise<StopTaskResult> {
-    return { stopped: false };
+  stopTask(taskId: string): Promise<StopTaskResult> {
+    return stopTaskWith(this.controls, taskId);
   }
 
   setGoal(objective: string, options?: GoalOptions): Promise<SetGoalResult> {
     return this.goals.setGoal(objective, options);
+  }
+
+  pauseGoal(): Promise<PauseGoalResult> {
+    return this.goals.pauseGoal();
+  }
+
+  resumeGoal(): Promise<SetGoalResult> {
+    return this.goals.resumeGoal();
   }
 
   clearGoal(options?: { reason?: "cleared" | "blocked" }): Promise<ClearGoalResult> {

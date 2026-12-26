@@ -1,3 +1,7 @@
+import { createSessionControls, stopTaskWith, type SessionControls } from "../../control-plane.js";
+import { checkMessage, messageText, unsentTurn, type SessionMessage } from "../../messages.js";
+import { assertNoOutputSchema } from "../../utils/output-schema.js";
+import { piControlCapabilities } from "./capabilities.js";
 import { unsupportedSessionTelemetry } from "../../telemetry/integration.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import * as fs from "node:fs/promises";
@@ -9,6 +13,7 @@ import type {
   ClearGoalResult,
   GoalOptions,
   GoalState,
+  PauseGoalResult,
   StopTaskResult,
   SendHandle,
   SendOptions,
@@ -49,6 +54,7 @@ interface PendingTurn {
 
 /** Create + connect a persistent `pi --mode rpc` session. */
 export async function createPiSession(ctx: SessionContext): Promise<AgentSession> {
+  assertNoOutputSchema("Pi", ctx.config);
   const session = new PiSession(ctx);
   await session.connect();
   return unsupportedSessionTelemetry(session);
@@ -56,12 +62,16 @@ export async function createPiSession(ctx: SessionContext): Promise<AgentSession
 
 /** @internal Exported for unit testing — not part of the public API. */
 export class PiSession implements AgentSession {
+  readonly controls: SessionControls = createSessionControls(this, piControlCapabilities);
+  private _promptId: string | null = null;
   private _state: SessionState = "idle";
   private proc: ChildProcess | null = null;
   private _sessionPath = "";
   private _lineBuffer = "";
 
   private _turnActive = false;
+  /** `agent_end` arrived, and its events are still going out. */
+  private _ending = false;
   private _turnText = "";
   private _pending: PendingTurn | null = null;
   private _inFlight: Promise<TurnResult> | null = null;
@@ -184,14 +194,20 @@ export class PiSession implements AgentSession {
   }
 
   private handleLine(line: string): void {
-    // Command acks (`{"type":"response",...}`) aren't agent events — skip.
     let obj: unknown;
     try {
       obj = JSON.parse(line);
     } catch {
       return;
     }
-    if (obj && typeof obj === "object" && (obj as Record<string, unknown>)["type"] === "response") return;
+    if (obj && typeof obj === "object" && (obj as Record<string, unknown>)["type"] === "response") {
+      // Pi acknowledges a prompt it accepts. One it refuses never gets an `agent_end`.
+      const response = obj as Record<string, unknown>;
+      if (response["success"] === false && this._promptId !== null && response["id"] === this._promptId) {
+        this.failPending(String(response["error"] ?? "Pi refused the prompt"));
+      }
+      return;
+    }
 
     const ev = parsePiStreamLine(line);
     if (!ev) return;
@@ -202,6 +218,11 @@ export class PiSession implements AgentSession {
     if (ev.type === "result" && this._staleEnds > 0) {
       this._staleEnds--;
       return;
+    }
+
+    if (ev.type === "result") {
+      if (this._ending) return;
+      this._ending = true;
     }
 
     // Only accumulate/emit while a turn is active so stragglers from a finished
@@ -263,16 +284,19 @@ export class PiSession implements AgentSession {
   // Public API
   // -------------------------------------------------------------------------
 
-  async send(message: string, options?: SendOptions): Promise<SendHandle> {
+  async send(input: string | SessionMessage, options?: SendOptions): Promise<SendHandle> {
+    const content = checkMessage(input, this.controls.capabilities);
     if (this._state === "closed") throw new Error("Session is closed");
     if (this._draining) throw new Error("Session is draining — no new sends accepted");
     if (this._turnActive) {
       throw new Error("Pi session is busy — a turn is already in progress (concurrentSend not supported)");
     }
     if (!this.proc?.stdin) throw new Error("Pi session is not connected");
+    if (options?.signal?.aborted) return { uuid: uuidv7(), result: Promise.resolve(unsentTurn()) };
 
     const uuid = uuidv7();
     this._turnActive = true;
+    this._ending = false;
     this._turnText = "";
     this._state = "thinking";
 
@@ -288,14 +312,14 @@ export class PiSession implements AgentSession {
       if (timeoutSec && timeoutSec > 0) {
         timer = setTimeout(() => this.onTurnInterrupt("timeout"), timeoutSec * 1000);
       }
-      if (options?.signal) {
-        if (options.signal.aborted) this.onTurnInterrupt("aborted");
-        else options.signal.addEventListener("abort", onAbort, { once: true });
-      }
+      options?.signal?.addEventListener("abort", onAbort, { once: true });
     });
     this._inFlight = result;
 
-    this.proc.stdin.write(JSON.stringify({ id: uuid, type: "prompt", message }) + "\n");
+    this._promptId = uuid;
+    const images = content.content.flatMap((part) => part.type === "image" && part.source.type === "base64"
+      ? [{ type: "image", data: part.source.data, mimeType: part.source.mediaType }] : []);
+    this.proc.stdin.write(JSON.stringify({ id: uuid, type: "prompt", message: messageText(content), ...(images.length ? { images } : {}) }) + "\n");
     return { uuid, result };
   }
 
@@ -307,7 +331,7 @@ export class PiSession implements AgentSession {
     // never acks — and then swallow the eventual stale `agent_end`.
     this._pendingStatus = status;
     this._pendingMessage = status === "timeout" ? "Turn exceeded its timeout" : "Turn aborted";
-    void this.interrupt();
+    this.writeAbort();
     if (this._graceTimer) clearTimeout(this._graceTimer);
     const graceMs = (this.ctx.config?.graceSec ?? 5) * 1000;
     this._graceTimer = setTimeout(() => {
@@ -321,13 +345,20 @@ export class PiSession implements AgentSession {
     return { cancelled: false };
   }
 
-  async stopTask(_taskId: string): Promise<StopTaskResult> {
-    // pi has no per-task stop control; capabilities.stopTask is false.
-    return { stopped: false };
+  stopTask(taskId: string): Promise<StopTaskResult> {
+    return stopTaskWith(this.controls, taskId);
   }
 
   setGoal(objective: string, options?: GoalOptions): Promise<SetGoalResult> {
     return this._goals.setGoal(objective, options);
+  }
+
+  pauseGoal(): Promise<PauseGoalResult> {
+    return this._goals.pauseGoal();
+  }
+
+  resumeGoal(): Promise<SetGoalResult> {
+    return this._goals.resumeGoal();
   }
 
   clearGoal(options?: { reason?: "cleared" | "blocked" }): Promise<ClearGoalResult> {
@@ -339,6 +370,11 @@ export class PiSession implements AgentSession {
   }
 
   async interrupt(): Promise<void> {
+    if (this._pending && !this._pending.settled) this.onTurnInterrupt("aborted");
+    else this.writeAbort();
+  }
+
+  private writeAbort(): void {
     if (this.proc?.stdin && !this.proc.stdin.destroyed) {
       try {
         this.proc.stdin.write(JSON.stringify({ type: "abort" }) + "\n");
@@ -362,6 +398,7 @@ export class PiSession implements AgentSession {
 
   async close(): Promise<void> {
     this._state = "closed";
+    this.failPending("Pi session closed");
     const proc = this.proc;
     this.proc = null;
     if (proc && !proc.killed) {

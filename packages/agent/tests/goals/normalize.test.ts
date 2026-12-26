@@ -49,9 +49,28 @@ describe("goal normalization", () => {
       expect(f).toEqual({ objective: "tests pass", status: "active", met: false, enforced: true, source: "sentinel" });
     });
 
-    it("met:true → met", () => {
+    // Each of these is a record Claude Code 2.1.354 wrote.
+    it("not met yet → active, with what the judge said", () => {
+      const f = normalizeClaudeGoalAttachment({ type: "goal_status", met: false, condition: "tests pass", reason: "two still fail" });
+      expect(f).toEqual({ objective: "tests pass", status: "active", met: false, enforced: true, source: "sentinel", reason: "two still fail" });
+    });
+
+    it("met → met, with what it took", () => {
+      const f = normalizeClaudeGoalAttachment({ type: "goal_status", met: true, condition: "tests pass", reason: "all green", iterations: 2, durationMs: 61_400, tokens: 8 });
+      expect(f).toEqual({
+        objective: "tests pass", status: "met", met: true, enforced: true, source: "sentinel",
+        reason: "all green", iterations: 2, timeUsedSeconds: 61, tokensUsed: 8,
+      });
+    });
+
+    it("`/goal clear` → cleared, though the record says met", () => {
       const f = normalizeClaudeGoalAttachment({ type: "goal_status", met: true, sentinel: true, condition: "tests pass" });
-      expect(f).toMatchObject({ status: "met", met: true, enforced: true, source: "sentinel" });
+      expect(f).toEqual({ objective: "tests pass", status: "cleared", met: false, enforced: true, source: "host" });
+    });
+
+    it("judged impossible → blocked", () => {
+      const f = normalizeClaudeGoalAttachment({ type: "goal_status", met: false, failed: true, condition: "find a zebra", reason: "no zebras here", iterations: 1, durationMs: 22, tokens: 2 });
+      expect(f).toMatchObject({ status: "blocked", met: false, blockedReason: "impossible", reason: "no zebras here" });
     });
 
     it("non-goal attachment → null", () => {
@@ -77,7 +96,7 @@ describe("goal normalization", () => {
       ["budget-limited", "blocked", false, "budget"],
       ["budget_limited", "blocked", false, "budget"],
       ["budgetLimited", "blocked", false, "budget"], // camelCase, lowercased internally
-      ["usageLimited", "blocked", false, "budget"],
+      ["usageLimited", "blocked", false, "usage_limit"],
       ["blocked", "blocked", false, "needs_input"],
       ["cleared", "cleared", false, undefined],
       [null, "active", false, undefined],
@@ -119,6 +138,10 @@ describe("goal normalization", () => {
     it("budget-limited is system-sourced regardless of the passed source", () => {
       const f = normalizeCodexGoalRecord({ objective: "x", status: "budget-limited" }, "model");
       expect(f).toMatchObject({ status: "blocked", source: "agentex", blockedReason: "budget" });
+    });
+
+    it("says when the goal began", () => {
+      expect(normalizeCodexGoalRecord({ objective: "x", status: "active", createdAt: 1_798_178_735 })).toMatchObject({ startedAt: "2026-12-25T06:05:35.000Z" });
     });
 
     it("snake_case telemetry keys also parse", () => {

@@ -93,6 +93,7 @@ export async function executeCodexSession(ctx: ExecutionContext): Promise<Execut
     signal: abort.signal.aborted ? "SIGTERM" : null, status, startedAt, completedAt,
     durationMs: Date.parse(completedAt) - Date.parse(startedAt), errorMessage, errorCode,
     usage: turn?.usage, costUsd: turn?.costUsd ?? null, model, summary: turn?.summary ?? null,
+    ...(turn?.structuredOutput !== undefined ? { structuredOutput: turn.structuredOutput } : {}),
     sessionParams: sessionId ? { sessionId, cwd } : null, sessionDisplayId: sessionId,
     clearSession: Boolean(restored?.["sessionId"] && sessionId && restored["sessionId"] !== sessionId),
     billingType, raw, workspace, serviceTier: turn?.serviceTier ?? session?.serviceTier };

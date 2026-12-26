@@ -14,6 +14,7 @@ import { resolveInstructions } from "../../utils/instructions.js";
 import { createToolNameTracker } from "../../utils/tool-names.js";
 import { prepareWorkspace } from "../../utils/workspace.js";
 import type { PreparedWorkspace } from "../../utils/workspace.js";
+import { parseStructuredOutput } from "../../utils/output-schema.js";
 import { uuidv7 } from "../../utils/uuid.js";
 import {
   parseCodexJsonl,
@@ -148,6 +149,13 @@ async function executeCodexProviderInner(ctx: ExecutionContext): Promise<Executi
   // 4. Determine session resume
   const sessionId = codexResumeId(ctx.sessionParams ?? null, cwd);
 
+  // `codex exec` reads a schema from a file only. One in extraArgs wins, as every flag there does.
+  const schemaDir = config.outputSchema && !extra.runtimeArgs.some((arg) => arg === "--output-schema" || arg.startsWith("--output-schema="))
+    ? await fs.mkdtemp(path.join(os.tmpdir(), "agentex-codex-schema-"))
+    : null;
+  const schemaFile = schemaDir && path.join(schemaDir, "schema.json");
+  if (schemaFile) await fs.writeFile(schemaFile, JSON.stringify(config.outputSchema), { mode: 0o600 });
+
   // 5. Build args
   const buildArgs = (resumeSessionId: string | null): string[] => {
     const args = [...resolvedBinary.prefixArgs];
@@ -162,6 +170,7 @@ async function executeCodexProviderInner(ctx: ExecutionContext): Promise<Executi
     }
     if (model) args.push("--model", model);
     if (config.effort) args.push("-c", `model_reasoning_effort=${JSON.stringify(config.effort)}`);
+    if (schemaFile) args.push("--output-schema", schemaFile);
     args.push(...extra.runtimeArgs);
     if (resumeSessionId) {
       args.push("resume", resumeSessionId, "-");
@@ -289,18 +298,23 @@ async function executeCodexProviderInner(ctx: ExecutionContext): Promise<Executi
   };
 
   // 7. Initial attempt
-  let proc = await runAttempt(sessionId);
+  let proc: Awaited<ReturnType<typeof runAttempt>>;
   let clearSession = false;
+  try {
+    proc = await runAttempt(sessionId);
 
-  // Check for unknown session — retry once
-  if (
-    sessionId &&
-    !proc.timedOut &&
-    (proc.exitCode ?? 0) !== 0 &&
-    isCodexUnknownSessionError(proc.stdout, proc.stderr)
-  ) {
-    proc = await runAttempt(null);
-    clearSession = true;
+    // Check for unknown session — retry once
+    if (
+      sessionId &&
+      !proc.timedOut &&
+      (proc.exitCode ?? 0) !== 0 &&
+      isCodexUnknownSessionError(proc.stdout, proc.stderr)
+    ) {
+      proc = await runAttempt(null);
+      clearSession = true;
+    }
+  } finally {
+    if (schemaDir) await fs.rm(schemaDir, { recursive: true, force: true }).catch(() => undefined);
   }
 
   const parsed = parseCodexJsonl(proc.stdout);
@@ -388,6 +402,7 @@ async function executeCodexProviderInner(ctx: ExecutionContext): Promise<Executi
     costUsd: null,
     model: resolvedModel,
     summary: parsed.summary,
+    ...(config.outputSchema && status === "completed" ? parseStructuredOutput(parsed.summary) : {}),
     sessionParams: resultSessionParams,
     sessionDisplayId: resolvedSessionId,
     clearSession,

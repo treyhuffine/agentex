@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { access, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { translateCodexExecArgs } from "../../../src/providers/codex/app-server-execute.js";
 import { executeCodexProvider } from "../../../src/providers/codex/execute.js";
 import { createCodexSession } from "../../../src/providers/codex/session.js";
@@ -383,15 +383,16 @@ describe("Codex app-server failures", () => {
     await withTmp(async (scratch) => {
       const pidFile = path.join(await tempDir(), "pid");
       const controller = new AbortController();
-      setTimeout(() => controller.abort(), 300);
-      const result = await executeCodexProvider({
+      const running = executeCodexProvider({
         prompt: "hi",
         cwd: await tempDir(),
         signal: controller.signal,
         env: { MOCK_CODEX_HANG_METHOD: "initialize", MOCK_PID_FILE: pidFile },
         config: { command: MOCK_APP_SERVER, skillDirs: [await skill(await tempDir(), "alpha")], graceSec: 1 },
       });
-      expect(result).toMatchObject({ status: "aborted", errorCode: "aborted" });
+      await vi.waitFor(() => readFile(pidFile, "utf8"), 10_000);
+      controller.abort();
+      expect(await running).toMatchObject({ status: "aborted", errorCode: "aborted" });
       expect(alive(Number(await readFile(pidFile, "utf8")))).toBe(false);
       expect((await readdir(scratch)).filter((name) => name.startsWith("agentex-skills-"))).toEqual([]);
     });

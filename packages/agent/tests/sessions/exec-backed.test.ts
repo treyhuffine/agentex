@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createExecBackedSession } from "../../src/sessions/exec-backed.js";
+import { UNSUPPORTED_CONTROLS } from "../../src/control-plane.js";
 import { cursorSessionCodec } from "../../src/providers/cursor/codec.js";
 import type { ExecutionContext, ExecutionResult } from "../../src/types.js";
 
@@ -50,6 +51,23 @@ describe("createExecBackedSession", () => {
     await session.interrupt();
     await expect(first.result).resolves.toMatchObject({ status: "aborted" });
     release();
+  });
+
+  it("takes a message's text and schema, and refuses an image instead of dropping it", async () => {
+    const execute = vi.fn(async (ctx: ExecutionContext) => ({ ...result("cursor-1", ctx.prompt), structuredOutput: { ok: true } }));
+    const session = createExecBackedSession({
+      providerType: "cursor", execute, sessionCodec: cursorSessionCodec, ctx: { config: { model: "m" } },
+      capabilities: { controlPlane: { ...UNSUPPORTED_CONTROLS, resume: true, structuredOutput: "message", imageSources: ["url"] } },
+    });
+    const { result: turn } = await session.send({ content: [{ type: "text", text: "one" }, { type: "text", text: "two" }], outputSchema: { type: "object" } });
+    expect(await turn).toMatchObject({ summary: "one\ntwo", structuredOutput: { ok: true } });
+    expect(execute.mock.calls[0]![0].config).toEqual({ model: "m", outputSchema: { type: "object" } });
+    await expect(session.send({ content: [{ type: "text", text: "look" }, { type: "image", source: { type: "url", url: "https://example.invalid/a.png" } }] })).rejects.toMatchObject({ code: "unsupported_message" });
+    await (await session.send("plain")).result;
+    // The schema was for the one message.
+    expect(execute.mock.calls[1]![0].config).toEqual({ model: "m" });
+    expect(execute).toHaveBeenCalledTimes(2);
+    await session.close();
   });
 
   it("runs onClose once, after an in-flight turn settles", async () => {

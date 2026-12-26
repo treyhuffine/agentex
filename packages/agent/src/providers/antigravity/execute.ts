@@ -12,7 +12,7 @@ import {
   classifyAgyFailure,
   mapAgyExecutionStatus,
 } from "./parse.js";
-import { AGY_SIGN_IN_MESSAGE, buildAgyArgs, findAgyBinary, readAgyResumeId } from "./runtime.js";
+import { AGY_SIGN_IN_MESSAGE, assertAgyStructuredOutput, buildAgyArgs, findAgyBinary, readAgyResumeId } from "./runtime.js";
 import { cleanupAgySkills, prepareAgySkills, type AgySkills } from "./skills.js";
 
 /**
@@ -61,6 +61,9 @@ async function executeAntigravityProviderInner(ctx: ExecutionContext): Promise<E
     ctx.onLifecycle?.({ phase: "error", message: errorMessage });
     return finish({ status: "failed", errorMessage, errorCode: "binary_not_found", model: null });
   }
+
+  try { await assertAgyStructuredOutput(binary, { cwd, env: ctx.env, config }); }
+  catch (error) { return finish({ status: "failed", errorCode: "unsupported_configuration", errorMessage: error instanceof Error ? error.message : String(error) }); }
 
   let workspace: PreparedWorkspace | undefined;
   if (config.workspace) {
@@ -217,6 +220,7 @@ async function executeAntigravityProviderInner(ctx: ExecutionContext): Promise<E
       errorCode,
       ...(usage ? { usage } : {}),
       model,
+      ...(result?.structuredOutput !== undefined ? { structuredOutput: result.structuredOutput } : {}),
       summary: result?.response.trim() || assistantText.join("\n\n").trim() || null,
       sessionParams: conversationId ? { sessionId: conversationId, cwd } : null,
       sessionDisplayId: conversationId,

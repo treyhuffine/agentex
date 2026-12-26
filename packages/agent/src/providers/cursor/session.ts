@@ -1,3 +1,5 @@
+import { assertNoOutputSchema } from "../../utils/output-schema.js";
+import { cursorControlCapabilities } from "./capabilities.js";
 import { unsupportedSessionTelemetry } from "../../telemetry/integration.js";
 import type { AgentSession, SessionContext } from "../../types.js";
 import { createExecBackedSession } from "../../sessions/exec-backed.js";
@@ -12,6 +14,7 @@ import { cleanupCursorSkills, prepareCursorSkills, type CursorSkills } from "./s
  * and removes them on close.
  */
 export async function createCursorSession(ctx: SessionContext): Promise<AgentSession> {
+  assertNoOutputSchema("Cursor", ctx.config);
   let skills: CursorSkills | null = null;
   try {
     skills = await prepareCursorSkills(ctx.config?.skillDirs);
@@ -23,7 +26,7 @@ export async function createCursorSession(ctx: SessionContext): Promise<AgentSes
     execute: (execCtx) => executeCursorProvider(execCtx, skills),
     sessionCodec: cursorSessionCodec,
     ctx,
-    capabilities: { goals: EMULATED_GOAL_CAPABILITY },
+    capabilities: { goals: EMULATED_GOAL_CAPABILITY, controlPlane: cursorControlCapabilities },
     onClose: () => cleanupCursorSkills(skills),
   }));
 }

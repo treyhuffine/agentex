@@ -7,7 +7,7 @@ import type {
   RateLimitInfo,
   StreamEvent,
 } from "../../types.js";
-import { normalizeClaudeGoalAttachment, type NormalizedGoalFields } from "../../goals/normalize.js";
+import { normalizeClaudeGoalAttachment, optionalGoalFields, type NormalizedGoalFields } from "../../goals/normalize.js";
 
 const PROVIDER_TYPE = "claude";
 
@@ -109,9 +109,9 @@ function goalEventFromFields(
     met: fields.met,
     enforced: fields.enforced,
     source: fields.source,
+    ...optionalGoalFields(fields),
     ...baseFieldsFromEvent(event, null),
   };
-  if (fields.blockedReason !== undefined) ev.blockedReason = fields.blockedReason;
   return ev;
 }
 

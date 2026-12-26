@@ -3,10 +3,16 @@ import { randomUUID } from "node:crypto";
 import { record } from "../utils/jsonl-lines.js";
 
 export class NativeTelemetryError extends Error {
-  constructor(readonly kind: "unsupported" | "timeout" | "aborted" | "closed", message: string) { super(message); }
+  constructor(readonly kind: "unsupported" | "timeout" | "aborted" | "closed" | "refused", message: string, readonly code?: number) { super(message); }
 }
 
-/** Short-lived, non-inference control transport for explicit probes and capacity reads. */
+export interface NativeRpcOptions {
+  /** Reject with the provider's own words, for callers that must tell one refusal
+   *  from another. Off by default, since account errors can include auth details. */
+  explainRefusals?: boolean;
+}
+
+/** Short-lived, non-inference transport for probes, capacity reads and saved conversations. */
 export class NativeTelemetryRpc {
   private readonly proc: ChildProcess;
   private pending = new Map<string | number, { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }>();
@@ -17,13 +23,15 @@ export class NativeTelemetryRpc {
     this.end(new NativeTelemetryError("aborted", "Native telemetry read cancelled"));
     void this.close();
   };
-  constructor(command: string, args: string[], cwd: string, env: Record<string, string>, private readonly protocol: "codex" | "claude", private readonly signal?: AbortSignal) {
+  constructor(command: string, args: string[], cwd: string, env: Record<string, string>, private readonly protocol: "codex" | "claude", private readonly signal?: AbortSignal, private readonly options: NativeRpcOptions = {}) {
     if (signal?.aborted) throw new NativeTelemetryError("aborted", "Native telemetry read cancelled");
     this.proc = spawn(command, args, { cwd, env, stdio: ["pipe", "pipe", "ignore"] });
     this.proc.stdin!.on("error", () => this.end());
     this.proc.stdout!.setEncoding("utf8");
     this.proc.stdout!.on("data", (chunk: string) => {
       this.buffer += chunk;
+      // One answer can be megabytes of history. Splitting on every chunk of it would rescan it all each time.
+      if (!chunk.includes("\n")) return;
       const lines = this.buffer.split("\n"); this.buffer = lines.pop() ?? "";
       for (const line of lines) {
         try {
@@ -38,6 +46,10 @@ export class NativeTelemetryRpc {
           this.pending.delete(id);
           const error = this.protocol === "codex" ? record(response.error)?.message : response.subtype === "error" ? response.error : undefined;
           if (error !== undefined) {
+            if (this.options.explainRefusals) {
+              pending.reject(new NativeTelemetryError("refused", String(error), Number(record(response.error)?.code) || undefined));
+              continue;
+            }
             // Never forward native errors, which can include auth details.
             const unsupported = record(response.error)?.code === -32601 || (typeof error === "string"
               && /method.*not found|unknown (?:request|subtype|method)|unsupported|not supported|unrecognized/i.test(error));

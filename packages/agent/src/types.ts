@@ -1,6 +1,14 @@
 import type { NativeTitleOptions } from "./titles.js";
+import type { ControlCapabilities, SessionControls } from "./control-plane.js";
+import type { ConversationCapabilities, ConversationOps } from "./conversations.js";
+import type { SessionMessage } from "./messages.js";
 /** Static declaration of what a provider supports. */
 export interface ProviderCapabilities {
+  /** Static upper bound; session.controls.capabilities is authoritative for its native transport. */
+  controlPlane?: ControlCapabilities;
+  /** Static upper bound for `conversations`. An operation answers `unsupported`
+   * when the installed CLI, or an optional package it needs, can't do it. */
+  conversations?: ConversationCapabilities;
   /** Native metadata controls. These never imply automatic naming or library emulation. */
   sessionTitleRead?: boolean;
   sessionTitleWrite?: boolean;
@@ -71,9 +79,9 @@ export interface ProviderCapabilities {
    * disturbing the session or its other tasks. When `false`, `stopTask()` is
    * still callable but always returns `{ stopped: false }`.
    *
-   * Currently `true` only for the Claude provider, whose CLI exposes a
-   * `stop_task` control request the harness fulfills by killing the owning
-   * process — the model is not involved.
+   * Claude exposes `stop_task`; OpenCode 2 can cancel a background job. This is
+   * a static upper bound: session.controls.capabilities.stopTask reports what
+   * the running CLI supports. The model is not involved.
    */
   stopTask: boolean;
   /**
@@ -142,7 +150,8 @@ export interface ProviderCapabilities {
   strictMcpIsolation?: boolean;
   /** Connected upstream-provider credentials can be removed safely. */
   upstreamProviderDisconnect?: boolean;
-  /** Selection changes can be applied without starting a new host chat. */
+  /** Selection changes can be applied without starting a new host chat, by restarting the
+   *  session if need be. `controlPlane.liveConfiguration` lists what changes without that. */
   sessionModelChange?: boolean;
   sessionVariantChange?: boolean;
   sessionEffortChange?: boolean;
@@ -199,8 +208,8 @@ export interface ProviderRuntimeReport {
  * `active|paused|complete|budget-limited` thread status into one ladder.
  *
  *  - "active"  — armed, in progress.            (Claude met:false; Codex active)
- *  - "paused"  — retained, tracking suspended.  (Codex paused; not native to
- *                Claude — reachable there only via the emulation engine.)
+ *  - "paused"  — kept, but nobody works on it.  (Codex thread status; held by
+ *                agentex on every other provider. See `AgentSession.pauseGoal`.)
  *  - "met"     — satisfied / complete.          (Claude met:true; Codex complete)
  *  - "blocked" — cannot proceed. Absorbs Codex `budget-limited`, a user-input
  *                blocker, and the emulation engine's iteration cap. Carries a
@@ -209,8 +218,24 @@ export interface ProviderRuntimeReport {
  */
 export type GoalStatus = "active" | "paused" | "met" | "blocked" | "cleared";
 
-/** Why a `blocked` goal is blocked. */
-export type GoalBlockedReason = "budget" | "needs_input" | "max_iterations" | "sentinel_error";
+/**
+ * Why a `blocked` goal is blocked.
+ *
+ *  - "budget"         — the goal's own token budget ran out. (Codex)
+ *  - "usage_limit"    — the account's usage limit was reached. (Codex)
+ *  - "needs_input"    — the agent, or the host, says it needs a person.
+ *  - "impossible"     — the judge decided it can't be met. `reason` says why. (Claude)
+ *  - "refused"        — the provider would not take the goal. `errorMessage` says why.
+ *  - "max_iterations" / "sentinel_error" — the emulation engine gave up.
+ */
+export type GoalBlockedReason =
+  | "budget"
+  | "usage_limit"
+  | "needs_input"
+  | "impossible"
+  | "refused"
+  | "max_iterations"
+  | "sentinel_error";
 
 /** Who last changed the goal state. */
 export type GoalSource = "host" | "model" | "sentinel" | "agentex";
@@ -254,14 +279,18 @@ export interface GoalState {
   source: GoalSource;
   /** Why a `blocked` goal is blocked. Absent unless status === "blocked". */
   blockedReason?: GoalBlockedReason;
-  /** Error from goal evaluation when blockedReason is `sentinel_error`. */
+  /** What went wrong, when blockedReason is `sentinel_error` or `refused`. */
   errorMessage?: string;
-  /** Codex telemetry, when the provider reports it (reverse-engineered fields). */
+  /** What the judge last said about the goal: what is missing, or why it is met. (Claude) */
+  reason?: string;
+  /** When this goal began, when the provider says. Tells two goals with the same words apart. (Codex) */
+  startedAt?: string;
+  /** Tokens and working time spent on the goal. Codex reports them as it goes, Claude once at the end. */
   tokensUsed?: number;
   timeUsedSeconds?: number;
   /** Codex soft budget when set via create_goal / `/goal --tokens`. */
   tokenBudget?: number;
-  /** Continuation turns the emulation engine has driven. Absent for native goals. */
+  /** Continuation turns the emulation engine has driven, or the rounds Claude reports once the goal is met. */
   iterations?: number;
   /** ISO timestamp of the last transition. */
   updatedAt: string;
@@ -291,19 +320,48 @@ export interface GoalOptions {
    * against infinite loops. Default 12. Ignored for non-enforced goals.
    */
   maxIterations?: number;
+  /**
+   * What to send to start the work, when it should say more than the
+   * objective: images, or the host's own context. Default: the objective.
+   * Claude's native goal is the `/goal` command, which carries the objective
+   * and nothing else, so it is ignored there.
+   */
+  message?: string | SessionMessage;
 }
 
-/** Result of `AgentSession.setGoal`. */
+/** Result of `AgentSession.setGoal` and `AgentSession.resumeGoal`. */
 export interface SetGoalResult {
   /** True when the goal was armed. */
   armed: boolean;
   /** The mechanism actually used (may differ from the request after fallback). */
   mechanism: "sentinel" | "model-tools" | "emulated";
+  /**
+   * The turn that starts the work, the same handle `send()` gives. Its result
+   * is not the goal's: Codex and the emulation engine keep starting turns after
+   * it. Absent when nothing was sent (an advisory goal, or a goal Codex resumes
+   * by itself).
+   */
+  turn?: SendHandle;
+}
+
+/** Outcome of `AgentSession.pauseGoal`. */
+export interface PauseGoalResult {
+  /**
+   * True when an active goal is now paused. False when none was, or the provider
+   * refused. Claude Code gives no answer, so there it means the goal is held here
+   * and Claude was told to drop it.
+   */
+  paused: boolean;
 }
 
 /** Outcome of `AgentSession.clearGoal`. */
 export interface ClearGoalResult {
-  /** True when an active goal was cleared; false when there was none. */
+  /**
+   * True when a goal was cleared. False when there was none, or the provider
+   * didn't confirm it: then `getGoal()` still has the goal, and the provider may
+   * still be working toward it. Claude Code gives no answer, so there it means
+   * Claude was told to drop it.
+   */
   cleared: boolean;
 }
 
@@ -431,6 +489,9 @@ export interface ProviderModule {
   localHistory?: import("./history/types.js").LocalHistoryOps;
   /** Discover and read provider-owned saved sessions without storage coupling. */
   savedHistory?: import("./history/types.js").SavedHistoryOps;
+  /** Read or fork one saved conversation by session id. Use providerConversations()
+   *  for a typed answer from providers without it. */
+  conversations?: ConversationOps;
 }
 
 // Result of looking up a transcript for a given session.
@@ -717,6 +778,10 @@ export interface ProviderEndpointConfig {
 export interface ProviderConfig {
   command?: string;
   model?: string;
+  /** JSON Schema the provider holds every answer to. The parsed answer is on the
+   * result's `structuredOutput`. Honored where `controlPlane.structuredOutput` is
+   * set, and refused rather than ignored everywhere else. */
+  outputSchema?: Record<string, unknown>;
   /** Provider-native model variant, independent from reasoning effort. OpenCode
    *  only: a variant of the model's own that isn't an effort level (those are
    *  `ProviderModel.supportedEfforts`). Wins over `effort` when both are set. */
@@ -1093,6 +1158,8 @@ export interface TelemetrySurface<T> {
 
 // Execution output
 export interface ExecutionResult {
+  /** Native schema-constrained output, when returned by the harness. */
+  structuredOutput?: unknown;
   /** Latest speed observation; selection is not proof of billed inference speed. */
   serviceTier?: ServiceTierState;
   runId: string;
@@ -1343,6 +1410,13 @@ export type StreamEvent =
        * older wire formats, and ordinary Claude text.
        */
       phase?: "commentary" | "final_answer";
+      /**
+       * Set when the agent sent this to the person in the middle of its work,
+       * without ending the turn. Codex does it in Persistent mode, where a turn
+       * can stay open for hours, so a host that waits for the turn to end before
+       * telling the person would never show it.
+       */
+      delivery?: "async";
     } & BaseStreamEventFields)
   | ({
       /**
@@ -1492,6 +1566,8 @@ export type StreamEvent =
       source: GoalSource;
       blockedReason?: GoalBlockedReason;
       errorMessage?: string;
+      reason?: string;
+      startedAt?: string;
       tokensUsed?: number;
       timeUsedSeconds?: number;
       tokenBudget?: number;
@@ -1559,8 +1635,11 @@ export type StreamEvent =
    * by itself. A host keying off its own `send()` sees that turn as idle and
    * reports the session as finished while it is visibly working.
    *
-   * Emitted for host-initiated turns too, so `turn_start` → `result` describes
-   * turn liveness straight off the stream.
+   * Claude and Antigravity emit it for host-initiated turns too, so
+   * `turn_start` → `turn_end` describes turn liveness straight off the stream.
+   * Codex and OpenCode emit it only for the turns they start by themselves
+   * (Codex to carry on with a goal, OpenCode when background work comes back).
+   * `send()` already covers the rest there.
    *
    * Deliberately does not name the background task behind a `resume`. Claude
    * delivers a task's result and opens the turn as two unlinked records, and
@@ -2035,7 +2114,9 @@ export interface SendOptions {
    *
    * Note: a session runs a single underlying agent, so interrupting one
    * timed-out send also ends any other sends coalesced into the same turn —
-   * the natural shape for the one-send-per-turn (scheduled-run) use case.
+   * the natural shape for the one-send-per-turn (scheduled-run) use case. A
+   * Claude message still waiting behind another turn is cancelled instead, and
+   * that turn keeps going.
    */
   timeoutSec?: number;
   /**
@@ -2049,6 +2130,8 @@ export interface SendOptions {
 
 /** A persistent session handle for multi-turn conversations. */
 export interface AgentSession {
+  /** Native controls. Use sessionControls() for sessions from custom providers. */
+  readonly controls?: SessionControls;
   /** Latest speed observation. Change config.serviceTier by resuming a session. */
   readonly serviceTier?: ServiceTierState;
   /** Read the harness-owned title without generating one. */
@@ -2085,10 +2168,14 @@ export interface AgentSession {
    * Multiple concurrent sends may resolve with the same shared `TurnResult`
    * if the CLI coalesces them. See `SendHandle` JSDoc.
    *
+   * Pass a `SessionMessage` to send images or ask for structured output.
+   * `controls.capabilities` says what this session takes. Anything it doesn't
+   * take throws `SessionMessageError` before any part is sent.
+   *
    * Pass `SendOptions` to bound this turn with a timeout and/or abort signal.
    * Throws if the session is closed or `drain()`ing.
    */
-  send(message: string, options?: SendOptions): Promise<SendHandle>;
+  send(message: string | SessionMessage, options?: SendOptions): Promise<SendHandle>;
 
   /**
    * Cancel a previously-sent message that is still queued in the CLI.
@@ -2108,6 +2195,7 @@ export interface AgentSession {
    * closed, or the `taskId` is unknown / already ended. The kill is performed
    * by the underlying CLI/harness (which owns the process); the model is not
    * involved and learns of the stop via the task's next lifecycle event.
+   * `controls.stopTask()` does the same and says why when it can't.
    */
   stopTask(taskId: string): Promise<StopTaskResult>;
 
@@ -2117,11 +2205,17 @@ export interface AgentSession {
    * the emulation engine otherwise. Resolves once the goal is armed — NOT when
    * it is met; watch for `goal_status` stream events for that.
    *
-   * Initial turn: Claude native `/goal` and the emulation engine both kick off
-   * a turn directed at the objective (mirroring native `/goal`, which starts
-   * immediately). Codex native goal mode only seeds durable thread state and
-   * starts NO turn — the model works toward it on your next `send()`. Advisory
-   * goals never start a turn.
+   * Setting a goal starts the work. The objective (or `options.message`) goes
+   * out as a turn, and `turn` is its handle. Advisory goals never start one.
+   *
+   * After that turn: Claude keeps the one turn open until the goal is met. Codex
+   * ends it and starts more by itself until the goal is complete, each reported
+   * as `turn_start` with `trigger: "resume"`. The emulation engine sends the next
+   * turn. So close out on `goal_status`, not on the first `result`.
+   *
+   * `interrupt()` stops the turn and nothing else. The goal stays active: Codex
+   * picks it up again when the conversation is reopened, and Claude at the next
+   * message. A person's Stop is `pauseGoal()`, then `interrupt()`.
    *
    * Enforcement caveat: Claude's native arm is fire-and-forget — a CLI that
    * doesn't honor headless `/goal` will report `armed: true` while nothing
@@ -2129,17 +2223,40 @@ export interface AgentSession {
    * provider, pass `enforce: "emulate"` (the library drives the loop itself).
    *
    * Setting a goal while one is active replaces it (emits `cleared` then
-   * `active`). `objective` is capped at 4,000 chars to match both native
-   * providers; longer input throws `RangeError`.
+   * `active`). When the provider doesn't confirm it let go of that one, this
+   * throws and the old goal stays. `objective` is capped at 4,000 chars to match
+   * both native providers; longer input throws `RangeError`.
    */
   setGoal(objective: string, options?: GoalOptions): Promise<SetGoalResult>;
 
   /**
    * Abort the active goal early. Emits a `goal_status` with status "cleared"
    * (or "blocked" when `reason: "blocked"`). Resolves `{cleared:false}` when no
-   * goal is active.
+   * goal is active, or the provider didn't confirm it. Then `getGoal()` keeps
+   * the goal, so ask again, or close the session to be sure nothing goes on.
+   *
+   * Throws when Codex never said whether a reopened conversation has a goal. The
+   * same goes for `pauseGoal()` and `resumeGoal()`.
    */
   clearGoal(options?: { reason?: "cleared" | "blocked" }): Promise<ClearGoalResult>;
+
+  /**
+   * Keep the goal, but stop working toward it. Emits `goal_status` with status
+   * "paused". The running turn carries on, so call `interrupt()` after this to
+   * stop it too. Resolves `{paused:false}` when no goal is active or the
+   * provider refused.
+   *
+   * Codex saves the pause with the conversation. Every other provider's pause
+   * lives in this session, so a host that needs it after a restart keeps the
+   * objective itself and calls `setGoal` again.
+   */
+  pauseGoal(): Promise<PauseGoalResult>;
+
+  /**
+   * Work toward a paused goal again, or give a blocked one another go. Resolves
+   * `{armed:false}` when there is neither.
+   */
+  resumeGoal(): Promise<SetGoalResult>;
 
   /** Current goal state, or null when none is armed. Reads live in-memory state. */
   getGoal(): GoalState | null;
@@ -2173,6 +2290,12 @@ export interface AgentSession {
 
 /** Result of a single turn within a session. */
 export interface TurnResult {
+  /** The saved turn this reply is in: what `fork()` and `controls.revert()` take. Not the
+   * `turnId` that pairs `turn_start` with `turn_end`. Absent where the provider doesn't
+   * say (read the conversation), and when no turn ran. */
+  conversationTurnId?: string;
+  /** Native schema-constrained output, when returned by the harness. */
+  structuredOutput?: unknown;
   serviceTier?: ServiceTierState;
   summary: string | null;
   usage?: Record<string, TokenUsage>;

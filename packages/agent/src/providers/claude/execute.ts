@@ -145,6 +145,7 @@ async function executeClaudeProviderInner(ctx: ExecutionContext): Promise<Execut
     if (config.maxTurns && config.maxTurns > 0) args.push("--max-turns", String(config.maxTurns));
     if (config.instructionsFile) args.push("--append-system-prompt-file", config.instructionsFile);
     if (skillsDir) args.push("--add-dir", skillsDir);
+    if (config.outputSchema) args.push("--json-schema", JSON.stringify(config.outputSchema));
     args.push(...claudeFeatureArgs(config, mcpConfigPath));
     // extraArgs stay LAST so hosts can override any generated flag.
     if (config.extraArgs) args.push(...config.extraArgs);
@@ -316,6 +317,7 @@ async function executeClaudeProviderInner(ctx: ExecutionContext): Promise<Execut
       costUsd: parsed.costUsd,
       model: resolvedModel,
       summary: parsed.summary,
+      ...(parsed.finalEvent && "structured_output" in parsed.finalEvent ? { structuredOutput: parsed.finalEvent["structured_output"] } : {}),
       sessionParams: resultSessionParams,
       sessionDisplayId: resolvedSessionId,
       clearSession,

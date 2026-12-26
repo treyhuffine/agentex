@@ -53,10 +53,9 @@ Built-in providers: `claude`, `codex`, `antigravity`, `gemini`, `cursor`, `openc
 
 #### Goals
 
-Attach a session-scoped **goal** and the library keeps the agent working until it's
-met — using each provider's native mechanism where it exists (Claude's `/goal`
-Stop-hook sentinel, Codex's thread goal) and an emulation loop everywhere else.
-Every transition surfaces as a normalized `goal_status` event.
+Give a session a **goal** and it keeps working until the goal is met. Claude and
+Codex use their own goals, and agentex runs the loop everywhere else. Every change
+arrives as a `goal_status` event.
 
 ```typescript
 const session = await getProvider("claude").createSession({
@@ -72,12 +71,15 @@ await session.setGoal("All tests in packages/agent pass under `pnpm test`.", {
 });
 // → goal_status: active … (agent works) … goal_status: met
 
-session.getGoal();         // { objective, status, met, enforced, … } | null
-await session.clearGoal(); // abort early
+session.getGoal();          // { objective, status, met, enforced, … } | null
+await session.pauseGoal();  // keep the goal, stop working toward it
+await session.resumeGoal();
+await session.clearGoal();
 ```
 
 `provider.capabilities.goals` tells you how a goal is enforced (`sentinel` /
-`model-tools` / `emulated`). See [`internal-docs/spec-goals.md`](./internal-docs/spec-goals.md).
+`model-tools` / `emulated`). See [Goals](./packages/agent/README.md#goals) for turns,
+stopping, and what each provider does.
 
 ### @agentex/workspace
 

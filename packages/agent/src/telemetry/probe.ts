@@ -5,7 +5,9 @@ import type { ProviderRuntimeContext, ProviderRuntimeReport } from "../types.js"
 import { findBinary } from "../utils/binary.js";
 import { runChildProcess } from "../utils/process.js";
 import { NativeTelemetryRpc } from "./native-rpc.js";
+import { codexControlProfile } from "../providers/codex/controls.js";
 import { codexMcpVersionSupported } from "../providers/codex/mcp.js";
+import { claudeAgentSdkUrl } from "../providers/claude/conversations.js";
 import { claudeContextUsage } from "../providers/claude/parse.js";
 import { readRateLimitsFromRpc } from "./rate-limit-read.js";
 import { claudeTelemetryArgs, telemetryRuntime, type NativeTelemetryProvider, type TelemetryRuntime } from "./runtime.js";
@@ -50,7 +52,16 @@ async function probeRuntime(runtime: TelemetryRuntime, signal: AbortSignal): Pro
   report.capabilities.sessionTitleWrite = capability(titleControls, titleControls ? undefined : "Native title controls were not verified for this runtime version");
   report.capabilities.nativeTitleGeneration = capability(runtime.provider === "claude" && titleControls,
     runtime.provider === "codex" ? "Codex's client generates titles, not app-server" : titleControls ? undefined : "Native title generation requires a verified Claude Code version");
+  if (runtime.provider === "claude") {
+    const sdk = claudeAgentSdkUrl() !== null;
+    report.capabilities.conversations = capability(sdk, sdk ? undefined : "Install @anthropic-ai/claude-agent-sdk to read and fork saved conversations");
+  }
   if (runtime.provider === "codex") {
+    if (report.binary.version) {
+      const { conversations } = await codexControlProfile(binary, report.binary.version, runtime.cwd, runtime.env);
+      const complete = conversations.read && conversations.forkTurn;
+      report.capabilities.conversations = capability(complete, complete ? undefined : "This Codex version can't read and fork saved conversations");
+    }
     const mcpSupported = codexMcpVersionSupported(report.binary.version);
     report.capabilities.mcp = report.capabilities.strictMcpIsolation = capability(mcpSupported,
       mcpSupported ? undefined : "Host-supplied MCP configuration/isolation requires Codex CLI 0.160.0 or newer");

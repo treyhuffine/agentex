@@ -1,6 +1,6 @@
 {
   "name": "@agentex/agent",
-  "version": "0.0.62",
+  "version": "0.0.63",
   "description": "Programmatic execution of AI coding agents including Claude Code, Codex, Cursor, OpenCode, and Antigravity",
   "repository": {
     "type": "git",
@@ -41,6 +41,7 @@
     "build": "tsc",
     "prepack": "pnpm run build",
     "test": "vitest run",
+    "test:real-controls": "AGENTEX_REAL_CONTROLS=1 vitest run controls.real goals.real",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "smoke": "tsx scripts/smoke.ts",
@@ -49,6 +50,7 @@
     "smoke:service-tiers": "tsx scripts/smoke-service-tiers.ts",
     "smoke:ultracode": "tsx scripts/smoke-ultracode.ts",
     "demo:durable": "tsx scripts/durable-session-demo.ts",
+    "demo:controls": "tsx scripts/native-controls-demo.ts",
     "diagnose:history": "tsx scripts/local-history-diagnostic.ts",
     "list-models": "tsx scripts/list-models.ts"
   },
@@ -71,13 +73,21 @@
     "node": ">=20.19.0"
   },
   "devDependencies": {
+    "@anthropic-ai/sdk": "^0.93.0",
     "@mariozechner/pi-coding-agent": "^0.62.0",
     "@types/node": "^25.3.5",
     "esbuild": "^0.27.0",
     "opencode-ai": "^1.3.2",
     "tsx": "^4.21.0",
     "typescript": "^5.7.0",
-    "vitest": "^3.0.0"
+    "vitest": "^3.0.0",
+    "zod": "^4.0.0"
+  },
+  "peerDependencies": {
+    "@anthropic-ai/claude-agent-sdk": ">=0.3.282 <1"
+  },
+  "peerDependenciesMeta": {
+    "@anthropic-ai/claude-agent-sdk": { "optional": true }
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^1.7.0"

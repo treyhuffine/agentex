@@ -28,3 +28,15 @@ export function claudeEffortFlagValue(effort: string, ultracode?: boolean): stri
   if (effort !== "ultra" && effort !== CLAUDE_ULTRACODE_FLAG) return effort;
   return ultracode === undefined ? CLAUDE_ULTRACODE_FLAG : "xhigh";
 }
+
+/**
+ * The same choice as live settings, or null for a level Claude doesn't have.
+ * A new `effortLevel` on its own switches Ultracode off, so the switch goes
+ * with it and stays as the session was started. Without `config.ultracode`,
+ * the old `ultra` and the flag's shorthand are `xhigh` with Ultracode on, and
+ * any other level leaves it.
+ */
+export function claudeEffortSettings(effort: string, ultracode?: boolean): { effortLevel: string; ultracode: boolean } | null {
+  if (effort === "ultra" || effort === CLAUDE_ULTRACODE_FLAG) return { effortLevel: "xhigh", ultracode: ultracode ?? true };
+  return (CLAUDE_EFFORTS as readonly string[]).includes(effort) ? { effortLevel: effort, ultracode: ultracode ?? false } : null;
+}

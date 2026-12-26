@@ -4,17 +4,20 @@ import type {
   GoalOptions,
   GoalSentinel,
   GoalState,
+  PauseGoalResult,
   SendHandle,
   SetGoalResult,
   StreamEvent,
   TurnResult,
 } from "../types.js";
+import type { SessionMessage } from "../messages.js";
 import {
   GOAL_OBJECTIVE_MAX,
   type GoalStatusEvent,
   type NormalizedGoalFields,
   goalStateFromEvent,
   isTerminalGoalStatus,
+  optionalGoalFields,
 } from "./normalize.js";
 import {
   buildKickoffMessage,
@@ -22,6 +25,17 @@ import {
   defaultNudge,
   runSentinel,
 } from "./sentinel.js";
+
+/** What a native arm did. */
+export interface NativeGoalArm {
+  armed: boolean;
+  /**
+   * The turn it sent to start the work. Kept when `armed` is false: a provider
+   * that took the message but not the goal has already been told what to do, so
+   * the emulation engine takes over without saying it again.
+   */
+  turn?: SendHandle;
+}
 
 /**
  * Everything a session must supply so the `GoalController` can run goals on its
@@ -39,7 +53,7 @@ export interface GoalControllerDeps {
    * sentinel's meta-turn, or (for native providers) the `/goal` command itself.
    * Usually `session.send` bound to the session.
    */
-  send: (message: string) => Promise<SendHandle>;
+  send: (message: string | SessionMessage) => Promise<SendHandle>;
   /**
    * Push a synthetic `goal_status` event to the host through the SAME channel
    * the session uses for parsed events. Only the controller calls this, and
@@ -52,14 +66,28 @@ export interface GoalControllerDeps {
   capability?: GoalCapability;
   /**
    * Native arm. Implement for providers with native goal support (Claude sends
-   * `/goal <objective>`; Codex seeds thread state). Return true if armed
-   * natively — the controller then relies on parser-emitted `goal_status`
-   * events and does NOT run the emulation loop. Return false to fall back to
-   * emulation. Only invoked for `enforce:"provider"` with no custom sentinel.
+   * `/goal <objective>`; Codex sends `message` and sets the thread goal).
+   * Return true (or `armed: true`) if armed natively — the controller then
+   * relies on parser-emitted `goal_status` events and does NOT run the
+   * emulation loop. Return false to fall back to emulation. Only invoked for
+   * `enforce:"provider"` with no custom sentinel.
    */
-  armNative?: (objective: string) => Promise<boolean>;
-  /** Native clear (Claude sends `/goal clear`; Codex clears thread state). */
-  clearNative?: (reason: "cleared" | "blocked") => Promise<void>;
+  armNative?: (objective: string, message?: string | SessionMessage) => Promise<boolean | NativeGoalArm>;
+  /**
+   * Native clear (Claude sends `/goal clear`; Codex clears thread state).
+   * Resolves false when the provider won't report it as a `goal_status`, so
+   * the controller does. Rejects when the provider didn't confirm it, so it may
+   * still be working toward the goal.
+   */
+  clearNative?: (reason: "cleared" | "blocked") => Promise<boolean | void>;
+  /**
+   * Native pause and resume. `"provider"` when the provider keeps a paused goal
+   * itself and reports the change (Codex). `"held"` when pausing means taking
+   * the goal away from the provider and keeping it here (Claude): the
+   * controller reports the pause, and arms the goal again to resume.
+   */
+  pauseNative?: { kind: "provider"; pause: () => Promise<boolean>; resume: () => Promise<boolean> }
+    | { kind: "held"; pause: () => Promise<boolean> };
 }
 
 type Mode = "idle" | "native" | "emulate" | "advisory";
@@ -104,7 +132,13 @@ export class GoalController {
   private evaluating = false;
   /** One-shot: skip advancing the loop for the next settle (set on interrupt). */
   private suspendNext = false;
-  /** Bumped on every set/clear so a stale in-flight loop cancels itself. */
+  /** True while a paused goal lives only here, taken away from its provider. */
+  private held = false;
+  /** The goal the last `setGoal` took over from. Its records can still arrive. */
+  private replaced: string | null = null;
+  /** The provider has yet to report that goal cleared, which it does without naming it. */
+  private expectCleared = false;
+  /** Bumped on every set/clear/pause so a stale in-flight loop cancels itself. */
   private generation = 0;
 
   constructor(private readonly deps: GoalControllerDeps) {}
@@ -156,15 +190,39 @@ export class GoalController {
       );
     }
 
-    // Replace any active goal — emit a synthetic `cleared` for the old one.
-    if (this.state && !isTerminalGoalStatus(this.state.status)) {
-      this.transition({
-        objective: this.state.objective,
-        status: "cleared",
-        met: false,
-        enforced: this.state.enforced,
-        source: "host",
-      });
+    const enforce = options.enforce ?? "provider";
+    const cap = this.deps.capability;
+    const customSentinel = options.sentinel;
+    const wantNative = enforce === "provider" && !customSentinel && !!this.deps.armNative;
+
+    // Replace any active goal: the host hears `cleared` for the old one.
+    this.replaced = null;
+    this.expectCleared = false;
+    let takeAway: (() => Promise<boolean>) | null = null;
+    // A blocked goal stays with Codex, which can take it up again. Another goal
+    // given to Codex takes its place, and one kept here doesn't.
+    const leftBlocked = this.state?.status === "blocked" && !wantNative && this.providerOwns() && this.deps.pauseNative?.kind === "provider";
+    const old = this.state && (!isTerminalGoalStatus(this.state.status) || leftBlocked) ? this.state : null;
+    if (old) {
+      const owned = this.providerOwns() && !this.held;
+      const native = this.deps.pauseNative;
+      let unreported = false;
+      if (owned && native?.kind === "held") takeAway = native.pause;
+      else if (owned && this.deps.clearNative && !(wantNative && old.objective === objective)) {
+        // Codex drops its goal only for another it is given, and would go on
+        // working toward this one if the new goal stays here or can't be set.
+        const gen = ++this.generation;
+        if (!(await this.clearProvider("cleared")).gone) {
+          throw new Error("setGoal: the provider didn't confirm it let go of the goal it has, so the new one wasn't set");
+        }
+        if (gen !== this.generation) return { armed: false, mechanism: this.mechanism() };
+        unreported = true;
+      }
+      if (this.state && (!isTerminalGoalStatus(this.state.status) || leftBlocked)) {
+        this.transition({ objective: old.objective, status: "cleared", met: false, enforced: old.enforced, source: "host" });
+        this.expectCleared = unreported;
+      }
+      if (old.objective !== objective) this.replaced = old.objective;
     }
 
     this.generation++;
@@ -173,51 +231,34 @@ export class GoalController {
     this.maxIterations = options.maxIterations ?? 12;
     this.sentinel = null;
     this.suspendNext = false;
+    this.held = false;
 
-    const enforce = options.enforce ?? "provider";
-    const cap = this.deps.capability;
-    const customSentinel = options.sentinel;
+    // Claude would hold the running turn for the old goal, and only then look
+    // at the new one. This fails only when Claude can't be reached at all.
+    if (takeAway) await takeAway();
 
     // --- advisory: record only, never gate ---
     if (enforce === "advisory") {
+      // The provider isn't told: a goal set on Codex starts work by itself,
+      // which is what an advisory goal promises not to do.
       this.mode = "advisory";
-      // Best-effort seed native state so a model-tools provider still "knows"
-      // the goal, but without any enforcement loop.
-      let nativeSeeded = false;
-      if (cap?.mechanism === "model-tools" && this.deps.armNative) {
-        nativeSeeded = await safeBool(this.deps.armNative(objective));
-      }
-      if (gen !== this.generation) return { armed: false, mechanism: "emulated" };
-      if (nativeSeeded) {
-        // The native provider will emit its own `active` goal_status; set
-        // optimistic state WITHOUT dispatching (mirrors native mode) so the host
-        // doesn't see a duplicate `active`.
-        this.state = {
-          objective,
-          status: "active",
-          met: false,
-          enforced: false,
-          source: "host",
-          updatedAt: nowIso(),
-        };
-      } else {
-        this.transition({
-          objective,
-          status: "active",
-          met: false,
-          enforced: false,
-          source: "host",
-        });
-      }
+      this.transition({
+        objective,
+        status: "active",
+        met: false,
+        enforced: false,
+        source: "host",
+      });
       return { armed: true, mechanism: cap?.mechanism ?? "emulated" };
     }
 
     // --- native passthrough (default, no custom sentinel) ---
-    const wantNative = enforce === "provider" && !customSentinel && !!this.deps.armNative;
+    let turn: SendHandle | undefined;
     if (wantNative) {
-      const armed = await safeBool(this.deps.armNative!(objective));
-      if (gen !== this.generation) return { armed: false, mechanism: "emulated" };
-      if (armed) {
+      const arm = await this.armNatively(objective, options.message);
+      turn = arm.turn;
+      if (gen !== this.generation) return { armed: false, mechanism: "emulated", ...(turn ? { turn } : {}) };
+      if (arm.armed) {
         this.mode = "native";
         // Native providers emit goal_status through their parser; set optimistic
         // state for immediate getGoal() and let `observe` reconcile. Do NOT
@@ -233,6 +274,7 @@ export class GoalController {
         return {
           armed: true,
           mechanism: cap?.mechanism === "model-tools" ? "model-tools" : "sentinel",
+          ...(turn ? { turn } : {}),
         };
       }
       // Native arm failed → fall through to emulation.
@@ -248,25 +290,114 @@ export class GoalController {
       enforced: true,
       source: "agentex",
     });
-    this.kickoff(objective, gen);
-    return { armed: true, mechanism: "emulated" };
+    turn ??= await this.kickoff(objective, options.message);
+    return { armed: true, mechanism: "emulated", turn };
+  }
+
+  /**
+   * Keep the goal but stop working toward it. The running turn isn't touched.
+   * Nobody sends the next one until `resumeGoal()`.
+   */
+  async pauseGoal(): Promise<PauseGoalResult> {
+    const goal = this.state;
+    if (!goal || goal.status !== "active") return { paused: false };
+    const native = this.providerOwns() ? this.deps.pauseNative : undefined;
+    // An emulated goal must not move on while the provider is being asked.
+    const gen = ++this.generation;
+    if (native) {
+      const held = native.kind === "held";
+      // Set first: the provider reports the goal gone before the call returns.
+      this.held = held;
+      if (!(await safeBool(native.pause()))) {
+        if (gen === this.generation) this.held = false;
+        return { paused: false };
+      }
+      // Replaced, cleared or finished while the provider was asked.
+      if (gen !== this.generation || (this.state && isTerminalGoalStatus(this.state.status))) return { paused: false };
+      if (!held) {
+        // The provider reports it too. This only makes getGoal() immediate.
+        this.state = { ...goal, ...this.state, status: "paused", updatedAt: nowIso() };
+        return { paused: true };
+      }
+    }
+    this.transition({ ...goal, ...optionalGoalFields(this.state ?? goal), status: "paused", met: false, source: "host" });
+    return { paused: true };
+  }
+
+  /** Work toward a paused goal again, or give a blocked one another go. */
+  async resumeGoal(): Promise<SetGoalResult> {
+    const goal = this.state;
+    if (!goal || (goal.status !== "paused" && goal.status !== "blocked")) return { armed: false, mechanism: this.mechanism() };
+    if (this.mode === "emulate" || (this.mode === "idle" && this.sentinel)) {
+      // Blocked or paused here, by this engine: carry on with the same judge.
+      this.generation++;
+      this.mode = "emulate";
+      this.suspendNext = false;
+      if (goal.status === "blocked") this.iterations = 0;
+      this.transition({ objective: goal.objective, status: "active", met: false, enforced: true, source: "host" });
+      return { armed: true, mechanism: "emulated", turn: await this.kickoff(goal.objective) };
+    }
+    const native = this.deps.pauseNative;
+    if (this.mode === "advisory") {
+      this.transition({ objective: goal.objective, status: "active", met: false, enforced: false, source: "host" });
+      return { armed: true, mechanism: this.mechanism() };
+    }
+    if (native?.kind === "provider") {
+      const gen = ++this.generation;
+      // Set first: the provider starts working, and says so, before the call returns.
+      this.mode = "native";
+      const { blockedReason: _reason, errorMessage: _message, ...rest } = goal;
+      this.state = { ...rest, status: "active", updatedAt: nowIso() };
+      const resumed = await safeBool(native.resume());
+      if (resumed || gen !== this.generation) return { armed: resumed, mechanism: this.mechanism() };
+    }
+    // Held here, or no longer with the provider: hand it over again.
+    this.state = null;
+    return this.setGoal(goal.objective);
+  }
+
+  /** The provider was sent the goal and turned it down, so nothing works toward it. */
+  refuseGoal(message: string): void {
+    if (this.mode !== "native" || !this.state || this.state.status !== "active") return;
+    this.generation++;
+    this.mode = "idle";
+    this.transition({
+      objective: this.state.objective,
+      status: "blocked",
+      met: false,
+      enforced: this.state.enforced,
+      source: "agentex",
+      blockedReason: "refused",
+      errorMessage: message,
+    });
   }
 
   async clearGoal(options: { reason?: "cleared" | "blocked" } = {}): Promise<ClearGoalResult> {
-    if (!this.state || isTerminalGoalStatus(this.state.status)) {
+    // A blocked goal can still be cleared: Codex keeps it, and shows it to the model.
+    if (!this.state || (isTerminalGoalStatus(this.state.status) && this.state.status !== "blocked")) {
       return { cleared: false };
     }
+    if (this.state.status === "blocked" && options.reason === "blocked") return { cleared: false };
     const reason = options.reason ?? "cleared";
     const objective = this.state.objective;
     const enforced = this.state.enforced;
-    const wasNative = this.mode === "native";
+    // A held goal is already gone from its provider.
+    const wasNative = this.providerOwns() && !this.held;
+    const mode = this.mode;
 
-    this.generation++; // cancel any in-flight emulation loop
+    const gen = ++this.generation; // cancel any in-flight emulation loop
+    this.expectCleared = false;
     this.mode = "idle";
     this.sentinel = null;
+    this.held = false;
 
     if (wasNative && this.deps.clearNative) {
-      await this.deps.clearNative(reason).catch(() => {});
+      const { gone, reported } = await this.clearProvider(reason);
+      if (!gone) {
+        // Kept as it is, so getGoal() stays true and the host can ask again.
+        if (gen === this.generation) this.mode = mode;
+        return { cleared: false };
+      }
       if (reason === "blocked") {
         // Native providers (e.g. Codex) have no host-asserted "blocked" — their
         // clear emits a `cleared` notification. Emit `blocked` synthetically so
@@ -280,6 +411,8 @@ export class GoalController {
           source: "host",
           blockedReason: "needs_input",
         });
+      } else if (!reported) {
+        this.transition({ objective, status: "cleared", met: false, enforced, source: "host" });
       } else {
         // Cleared: rely on the provider's authoritative `cleared` notification;
         // set optimistic state (no dispatch) so getGoal() is immediate.
@@ -310,16 +443,37 @@ export class GoalController {
   /**
    * Called by the session for every normalized event it dispatches to the host.
    * In native mode the parser is the source of truth for goal_status; adopt it.
+   *
+   * Returns false for a record about a goal that is already behind us, which
+   * the host must not see: it would take it for news about the current one.
    */
-  observe(event: StreamEvent): void {
-    if (event.type !== "goal_status") return;
-    // Once a goal is terminal, suppress stale late events FOR THE SAME goal (a
-    // clear-time `active`, or a `cleared` after a host-driven `blocked`) so they
-    // can't resurrect/downgrade it — but accept a genuinely NEW goal (a
-    // different, non-empty objective, e.g. the model created another).
-    if (this.state && isTerminalGoalStatus(this.state.status)) {
-      const isNewGoal = !!event.objective && event.objective !== this.state.objective;
-      if (!isNewGoal) return;
+  observe(event: StreamEvent): boolean {
+    if (event.type !== "goal_status") return true;
+    const current = this.state;
+    if (this.replaced !== null && event.objective === this.replaced) return false;
+    if (this.expectCleared && event.status === "cleared" && !event.objective) {
+      this.expectCleared = false;
+      return false;
+    }
+    if (current) {
+      const over = isTerminalGoalStatus(event.status);
+      const sameGoal = !event.objective || (event.objective === current.objective
+        && (!event.startedAt || !current.startedAt || event.startedAt === current.startedAt));
+      if (isTerminalGoalStatus(current.status)) {
+        // A late record can't bring a finished goal back, but a genuinely NEW
+        // goal counts (the model set another, in other words or later on), and
+        // so does a blocked one the provider took up again.
+        const unblocked = current.status === "blocked" && current.source !== "host" && event.status === "active";
+        if (sameGoal && !unblocked) return over;
+      } else if (this.held && sameGoal) {
+        // Held here: the provider's records of having it, and of dropping it,
+        // are behind us. It can still turn out to have been met, or given up
+        // on, just before the pause.
+        if (event.status === "active" || event.status === "cleared") return false;
+      } else if (over && !sameGoal) {
+        // The end of an earlier goal, read after this one began.
+        return false;
+      }
     }
     let next = goalStateFromEvent(event);
     // Defensive: a provider's terminal event (e.g. Codex `thread/goal/cleared`)
@@ -329,9 +483,11 @@ export class GoalController {
     }
     this.state = next;
     if (isTerminalGoalStatus(next.status)) {
+      this.held = false;
       this.mode = "idle";
       this.sentinel = null;
     }
+    return true;
   }
 
   /**
@@ -343,7 +499,7 @@ export class GoalController {
     if (this.evaluating) return; // ignore the default sentinel's meta-turn + nested settles
     if (this.suspendNext) { this.suspendNext = false; return; } // interrupted → pause one turn
     if (turn.status !== "completed") return; // aborted/timeout/failed/max_* → don't advance
-    if (!this.state || isTerminalGoalStatus(this.state.status)) return;
+    if (this.state?.status !== "active") return;
     if (!this.sentinel) return;
 
     const gen = this.generation;
@@ -381,8 +537,8 @@ export class GoalController {
           source: "agentex",
           blockedReason: "max_iterations",
         });
+        // The sentinel stays, so resumeGoal() can carry on with the same judge.
         this.mode = "idle";
-        this.sentinel = null;
         return;
       }
 
@@ -402,7 +558,6 @@ export class GoalController {
         errorMessage: error instanceof Error ? error.message : String(error),
       });
       this.mode = "idle";
-      this.sentinel = null;
     } finally {
       this.evaluating = false;
     }
@@ -410,9 +565,52 @@ export class GoalController {
 
   // ---- internals ----
 
-  private kickoff(objective: string, gen: number): void {
-    if (gen !== this.generation) return;
-    void this.deps.send(buildKickoffMessage(objective)).catch(() => {});
+  /** Send the message that starts the work. A goal nobody was told about is not set. */
+  private async kickoff(objective: string, message?: string | SessionMessage): Promise<SendHandle> {
+    try {
+      return await this.deps.send(message ?? buildKickoffMessage(objective));
+    } catch (error) {
+      if (this.state?.status === "active") {
+        this.transition({ objective, status: "cleared", met: false, enforced: this.state.enforced, source: "agentex" });
+      }
+      this.generation++;
+      this.mode = "idle";
+      this.sentinel = null;
+      throw error;
+    }
+  }
+
+  private async armNatively(objective: string, message?: string | SessionMessage): Promise<NativeGoalArm> {
+    try {
+      const arm = await this.deps.armNative!(objective, message);
+      return typeof arm === "boolean" ? { armed: arm } : arm;
+    } catch {
+      return { armed: false };
+    }
+  }
+
+  /** Have the provider drop its goal. Unless it's `gone`, it may still be working toward it. */
+  private async clearProvider(reason: "cleared" | "blocked"): Promise<{ gone: boolean; reported: boolean }> {
+    try {
+      return { gone: true, reported: (await this.deps.clearNative!(reason)) !== false };
+    } catch {
+      // It can have dropped the goal, and said so, before its answer was lost.
+      return { gone: this.state?.status === "cleared", reported: true };
+    }
+  }
+
+  /**
+   * Whether the provider holds this goal, so that changing it means telling the
+   * provider. True as well for a goal read back when a session reopened, or one
+   * the model set itself: neither came through `setGoal`.
+   */
+  private providerOwns(): boolean {
+    return this.mode === "native" || (this.mode === "idle" && this.sentinel === null);
+  }
+
+  private mechanism(): SetGoalResult["mechanism"] {
+    if (this.mode === "emulate" || this.sentinel) return "emulated";
+    return this.deps.capability?.mechanism ?? "emulated";
   }
 
   private makeDefaultSentinel(): GoalSentinel {
@@ -447,12 +645,8 @@ export class GoalController {
       turnId: null,
       parentToolCallId: null,
       raw: { synthetic: "goal", ...fields },
+      ...optionalGoalFields(fields),
     };
-    if (fields.blockedReason !== undefined) event.blockedReason = fields.blockedReason;
-    if (fields.errorMessage !== undefined) event.errorMessage = fields.errorMessage;
-    if (fields.tokensUsed !== undefined) event.tokensUsed = fields.tokensUsed;
-    if (fields.timeUsedSeconds !== undefined) event.timeUsedSeconds = fields.timeUsedSeconds;
-    if (fields.tokenBudget !== undefined) event.tokenBudget = fields.tokenBudget;
     if (this.mode === "emulate") event.iterations = this.iterations;
     return event;
   }

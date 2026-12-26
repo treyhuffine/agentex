@@ -5,6 +5,7 @@ import type {
   ProviderModule,
   SessionCodec,
 } from "../../types.js";
+import { withoutOutputSchema } from "../../utils/output-schema.js";
 import { uuidv7 } from "../../utils/uuid.js";
 
 /**
@@ -52,7 +53,7 @@ function readSessionKey(sessionParams: Record<string, unknown> | null | undefine
 /** Execute a single turn against a remote HTTP agent gateway. */
 export async function runHttpAgent(opts: HttpAgentOptions, ctx: ExecutionContext): Promise<ExecutionResult> {
   const { observeExecution } = await import("../../telemetry/integration.js");
-  return observeExecution(ctx, { context: false, rates: false }, (context) => runHttpAgentInner(opts, context));
+  return observeExecution(ctx, { context: false, rates: false }, (context) => withoutOutputSchema(opts.providerType, context, (run) => runHttpAgentInner(opts, run)));
 }
 
 async function runHttpAgentInner(opts: HttpAgentOptions, ctx: ExecutionContext): Promise<ExecutionResult> {

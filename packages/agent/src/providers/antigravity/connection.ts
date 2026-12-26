@@ -57,7 +57,7 @@ export class AgyConnection {
   private stderrTail = "";
   private exitInfo: { code: number | null; signal: string | null } | null = null;
   private finalized = false;
-  private readonly waiters: Array<(outcome: AgyTurnOutcome) => void> = [];
+  private readonly waiters: Array<{ resolve: (outcome: AgyTurnOutcome) => void; terminalSeen: boolean }> = [];
   private readonly exitWaiters: Array<() => void> = [];
 
   constructor(private readonly options: AgyConnectionOptions) {
@@ -121,7 +121,7 @@ export class AgyConnection {
   /** Resolves with the next `result` event, or with the exit when no result comes. */
   nextTurn(): Promise<AgyTurnOutcome> {
     if (this.finalized) return Promise.resolve(this.outcome(null));
-    return new Promise((resolve) => this.waiters.push(resolve));
+    return new Promise((resolve) => this.waiters.push({ resolve, terminalSeen: false }));
   }
 
   /** Signal the whole process group. */
@@ -159,11 +159,22 @@ export class AgyConnection {
   private enqueueLine(rawLine: string): void {
     const line = rawLine.replace(/\r$/, "");
     if (!line.trim()) return;
+    // Capture the native request owner when bytes arrive. A duplicate terminal
+    // queued in this stdout batch cannot settle a later send registered by a result handler.
+    const owner = this.waiters[0];
     this.chain = this.chain.then(async () => {
       await this.emitOutput("stdout", `${line}\n`);
       const parsed = this.options.parser.parseLine(line);
+      if (parsed.result) {
+        if (!owner || owner.terminalSeen) return;
+        owner.terminalSeen = true;
+      }
       for (const event of parsed.events) await this.emitEvent(event);
-      if (parsed.result) this.waiters.shift()?.(this.outcome(parsed.result));
+      if (parsed.result && owner) {
+        const index = this.waiters.indexOf(owner);
+        if (index >= 0) this.waiters.splice(index, 1);
+        owner.resolve(this.outcome(parsed.result));
+      }
     });
   }
 
@@ -223,7 +234,7 @@ export class AgyConnection {
     if (this.stderrLineBuffer.trim()) this.inspectStderrLine(this.stderrLineBuffer);
     this.stderrLineBuffer = "";
     this.chain = this.chain.then(() => {
-      for (const waiter of this.waiters.splice(0)) waiter(this.outcome(null));
+      for (const waiter of this.waiters.splice(0)) waiter.resolve(this.outcome(null));
       for (const waiter of this.exitWaiters.splice(0)) waiter();
     });
   }

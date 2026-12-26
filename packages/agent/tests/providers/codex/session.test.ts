@@ -1880,6 +1880,192 @@ describe("CodexSession — interrupt", () => {
   });
 });
 
+describe("CodexSession — turns Codex starts, and goals", () => {
+  const open = async (handlers: Parameters<typeof makeRpcProc>[0] = {}, onEvent?: (event: StreamEvent) => void | Promise<void>) => {
+    const events: StreamEvent[] = [];
+    const { proc, writes } = makeRpcProc({
+      initialize: () => ({}),
+      "thread/start": () => ({ thread: { id: "root" } }),
+      "turn/start": () => ({ turn: { id: "sent-turn", status: "inProgress" } }),
+      "turn/interrupt": () => ({}),
+      "thread/goal/set": (params) => ({ goal: { objective: "g", status: "active", ...params } }),
+      ...handlers,
+    });
+    const session = new CodexSessionImpl(proc, { onEvent: async (event) => { events.push(event); await onEvent?.(event); } }, "/tmp", "test-model", null);
+    await session.handshake();
+    const started = (id: string) => feedCodex(session, { jsonrpc: "2.0", method: "turn/started", params: { threadId: "root", turn: { id, status: "inProgress" } } });
+    const completed = (id: string, status = "completed") => feedCodex(session, {
+      jsonrpc: "2.0", method: "turn/completed", params: { threadId: "root", turn: { id, status }, usage: { input_tokens: 1, output_tokens: 1 } },
+    });
+    const flow = () => events.flatMap((event) => ["turn_start", "result", "turn_end"].includes(event.type) ? [`${event.type} ${event.turnId}`] : []);
+    return { proc, writes, session, events, started, completed, flow };
+  };
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+  it("reports a turn no send is behind, and stops it", async () => {
+    const { session, writes, events, started, completed, flow } = await open();
+    started("own-turn");
+    expect(session.state).toBe("thinking");
+    expect(session.controls.activeTurnId).toBe("own-turn");
+    await session.interrupt();
+    expect(paramsFor(writes, "turn/interrupt")).toEqual({ threadId: "root", turnId: "own-turn" });
+    completed("own-turn", "interrupted");
+    await vi.waitFor(() => expect(session.state).toBe("idle"));
+    expect(flow()).toEqual(["turn_start own-turn", "result own-turn", "turn_end own-turn"]);
+    expect(events.find((event) => event.type === "turn_start")).toMatchObject({ trigger: "resume" });
+    expect(events.find((event) => event.type === "turn_end")).toMatchObject({ trigger: "resume", reason: "result" });
+  });
+
+  it("keeps a turn that starts while the last one is still handing over its result", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const { session, writes, started, completed, flow } = await open({}, async (event) => { if (event.type === "result" && event.turnId === "sent-turn") await gate; });
+    const { result } = await session.send("go");
+    await tick();
+    completed("sent-turn");
+    started("own-turn");
+    release();
+    expect((await result).status).toBe("completed");
+    // The finished turn's cleanup must not take the running one with it.
+    expect(session.state).toBe("thinking");
+    await session.interrupt();
+    expect(paramsFor(writes, "turn/interrupt")["turnId"]).toBe("own-turn");
+    completed("own-turn", "interrupted");
+    await vi.waitFor(() => expect(session.state).toBe("idle"));
+    expect(flow()).toEqual(["result sent-turn", "turn_start own-turn", "result own-turn", "turn_end own-turn"]);
+  });
+
+  it("doesn't take a repeated start for a new turn", async () => {
+    const { session, started, completed, flow } = await open();
+    const { result } = await session.send("go");
+    started("sent-turn");
+    started("sent-turn");
+    completed("sent-turn");
+    await result;
+    started("sent-turn");
+    await tick();
+    expect({ state: session.state, flow: flow() }).toEqual({ state: "idle", flow: ["result sent-turn"] });
+  });
+
+  it("answers a message sent into it with its result", async () => {
+    const { session, started, completed, flow } = await open({ "turn/start": () => ({ turn: { id: "own-turn", status: "inProgress" } }) });
+    started("own-turn");
+    const { result } = await session.send("by the way");
+    completed("own-turn");
+    expect(await result).toMatchObject({ status: "completed", conversationTurnId: "own-turn" });
+    expect(flow()).toEqual(["turn_start own-turn", "result own-turn", "turn_end own-turn"]);
+  });
+
+  it("gives a message sent right after Stop a turn of its own", async () => {
+    let turns = 0;
+    const { session, writes, started, completed } = await open({ "turn/start": () => ({ turn: { id: `sent-${++turns}`, status: "inProgress" } }) });
+    started("own-turn");
+    // Codex says it stopped, and only then that the turn is over.
+    await session.interrupt();
+    const [one, two] = [session.send("Something else"), session.send("And this")];
+    await tick();
+    expect(methodsWritten(writes)).not.toContain("turn/start");
+    completed("own-turn", "interrupted");
+    const sent = await one;
+    const { result } = await two;
+    expect(writesFor(writes, "turn/start").map((write) => (write["params"] as { input: { text: string }[] }).input[0]!.text)).toEqual(["Something else", "And this"]);
+    completed("sent-1");
+    expect(await sent.result).toMatchObject({ status: "completed", conversationTurnId: "sent-1" });
+    expect(await result).toMatchObject({ status: "completed", conversationTurnId: "sent-1" });
+  });
+
+  it("puts a message into the running turn when its stop was refused", async () => {
+    let refuse!: () => void;
+    const { session, writes, started, completed } = await open({
+      "turn/start": () => ({ turn: { id: "own-turn", status: "inProgress" } }),
+      "turn/interrupt": () => new Promise((resolve) => { refuse = () => resolve(new RpcError(-32600, "not now")); }),
+    });
+    started("own-turn");
+    const stopping = session.interrupt();
+    const sending = session.send("by the way");
+    await tick();
+    expect(methodsWritten(writes)).not.toContain("turn/start");
+    refuse();
+    await expect(stopping).rejects.toThrow("not now");
+    const { result } = await sending;
+    completed("own-turn");
+    expect(await result).toMatchObject({ status: "completed", conversationTurnId: "own-turn" });
+  });
+
+  it("still sends when the end of a stopped turn never comes", async () => {
+    const { session, writes, started } = await open();
+    started("own-turn");
+    await session.interrupt();
+    vi.useFakeTimers();
+    try {
+      const sending = session.send("Something else");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await sending;
+    } finally { vi.useRealTimers(); }
+    expect(writesFor(writes, "turn/start")).toHaveLength(1);
+  });
+
+  it("closes the turn when the process goes away", async () => {
+    const { proc, events, started } = await open();
+    started("own-turn");
+    proc.emit("exit", 1, null);
+    await tick();
+    expect(events.at(-1)).toMatchObject({ type: "turn_end", turnId: "own-turn", reason: "session_closed" });
+  });
+
+  it("sends the goal, then sets it", async () => {
+    const { session, writes, completed } = await open();
+    const { armed, mechanism, turn } = await session.setGoal("ship it", { message: "context\n\nship it" });
+    expect({ armed, mechanism }).toEqual({ armed: true, mechanism: "model-tools" });
+    expect(methodsWritten(writes).slice(-2)).toEqual(["turn/start", "thread/goal/set"]);
+    expect(paramsFor(writes, "turn/start")["input"]).toEqual([{ type: "text", text: "context\n\nship it" }]);
+    expect(paramsFor(writes, "thread/goal/set")).toEqual({ threadId: "root", objective: "ship it", status: "active" });
+    completed("sent-turn");
+    expect((await turn!.result).status).toBe("completed");
+  });
+
+  it("drives the goal itself when Codex has goals turned off, without repeating the message", async () => {
+    const { session, writes, events } = await open({ "thread/goal/set": () => new RpcError(-32600, "goals feature is disabled") });
+    expect(await session.setGoal("ship it")).toMatchObject({ armed: true, mechanism: "emulated" });
+    expect(writesFor(writes, "turn/start")).toHaveLength(1);
+    await tick();
+    expect(events.filter((event) => event.type === "goal_status")).toMatchObject([{ status: "active", source: "agentex" }]);
+  });
+
+  it("pauses and resumes on the thread", async () => {
+    const { session, writes } = await open();
+    await session.setGoal("ship it");
+    expect(await session.pauseGoal()).toEqual({ paused: true });
+    expect(await session.resumeGoal()).toEqual({ armed: true, mechanism: "model-tools" });
+    expect(writesFor(writes, "thread/goal/set").map((write) => (write["params"] as Record<string, unknown>)["status"])).toEqual(["active", "paused", "active"]);
+    expect(writesFor(writes, "turn/start")).toHaveLength(1);
+  });
+
+  it("keeps a goal Codex didn't confirm it cleared", async () => {
+    let answer: () => unknown = () => new RpcError(-32603, "database is locked");
+    const { session, writes } = await open({ "thread/goal/clear": () => answer() });
+    await session.setGoal("ship it");
+    expect(await session.clearGoal()).toEqual({ cleared: false });
+    expect(session.getGoal()).toMatchObject({ objective: "ship it", status: "active" });
+    await expect(session.setGoal("rest", { enforce: "advisory" })).rejects.toThrow("didn't confirm");
+    answer = () => ({ cleared: true });
+    expect(await session.clearGoal()).toEqual({ cleared: true });
+    expect(session.getGoal()?.status).toBe("cleared");
+    expect(writesFor(writes, "thread/goal/clear")).toHaveLength(3);
+  });
+
+  it("doesn't call a message sent mid-turn the turn's answer", async () => {
+    const { session, completed } = await open();
+    const { result } = await session.send("go");
+    const say = (text: string, extra: object) => feedCodex(session, {
+      jsonrpc: "2.0", method: "item/completed", params: { threadId: "root", turnId: "sent-turn", item: { type: "agentMessage", id: text, text, phase: "final_answer", ...extra } },
+    });
+    say("a note", { delivery: "async" });
+    completed("sent-turn", "interrupted");
+    expect(await result).toMatchObject({ status: "aborted", summary: null });
+  });
+});
+
 describe("CodexSession — turn selection overrides", () => {
   it("forwards ProviderConfig model and effort to turn/start", async () => {
     const { proc, writes } = makeRpcProc({
@@ -2106,6 +2292,42 @@ describe("CodexSession — handshake resume", () => {
     );
     await session.handshake();
     expect(session.getGoal()).toBeNull();
+  });
+
+  describe("a goal Codex didn't answer about", () => {
+    const reopen = async (answer: () => Record<string, unknown> | RpcError) => {
+      const { proc, writes } = makeRpcProc({
+        initialize: () => ({}),
+        "thread/resume": (params) => ({ thread: { id: params["threadId"] } }),
+        "thread/goal/get": answer,
+        "thread/goal/clear": () => ({ cleared: true }),
+      });
+      const session = new CodexSessionImpl(proc, { sessionParams: { sessionId: "thr_existing" } }, "/tmp", "test-model", null);
+      await session.handshake();
+      expect(session.getGoal()).toBeNull();
+      return { session, writes };
+    };
+
+    it("asks again before it clears one", async () => {
+      let asked = 0;
+      const { session, writes } = await reopen(() => ++asked === 1 ? new RpcError(-32603, "database is locked") : { goal: { objective: "ship it", status: "active" } });
+      expect(await session.clearGoal()).toEqual({ cleared: true });
+      expect(methodsWritten(writes).slice(-2)).toEqual(["thread/goal/get", "thread/goal/clear"]);
+      expect(session.getGoal()).toMatchObject({ objective: "ship it", status: "cleared" });
+    });
+
+    it("doesn't pass off silence as no goal", async () => {
+      const { session, writes } = await reopen(() => new RpcError(-32603, "database is locked"));
+      await expect(session.clearGoal()).rejects.toThrow("didn't say whether this conversation has a goal");
+      await expect(session.pauseGoal()).rejects.toThrow("didn't say");
+      expect(methodsWritten(writes)).not.toContain("thread/goal/clear");
+    });
+
+    it("takes a refusal for its answer: no goals here", async () => {
+      const { session, writes } = await reopen(() => new RpcError(-32600, "goals feature is disabled"));
+      expect(await session.clearGoal()).toEqual({ cleared: false });
+      expect(writesFor(writes, "thread/goal/get")).toHaveLength(1);
+    });
   });
 
   it("recovers the resume id from the thread_id alias", async () => {
@@ -2452,7 +2674,7 @@ describe("CodexSession — usage", () => {
 });
 
 describe("CodexSession — collaboration mode", () => {
-  it("resolves modeId via collaborationMode/list and passes collaborationMode to thread/start", async () => {
+  it("resolves modeId via collaborationMode/list and starts the first turn in it", async () => {
     const { proc, writes } = makeRpcProc({
       initialize: () => ({}),
       "collaborationMode/list": () => ({
@@ -2461,14 +2683,18 @@ describe("CodexSession — collaboration mode", () => {
           { name: "Plan", mode: "plan", developer_instructions: "Investigate only." },
         ],
       }),
-      "thread/start": () => ({ thread: { id: "thr_mode" } }),
+      "thread/start": () => ({ thread: { id: "thr_mode" }, model: "gpt-5.4" }),
+      "turn/start": () => ({ turn: { id: "turn_mode" } }),
     });
     const session = new CodexSessionImpl(proc, { config: { modeId: "plan" } }, "/tmp", null, null);
     await session.handshake();
 
-    expect(paramsFor(writes, "thread/start")["collaborationMode"]).toEqual({
+    // Codex ignores a mode on thread/start. It needs the turn's model with it.
+    expect(paramsFor(writes, "thread/start")["collaborationMode"]).toBeUndefined();
+    await session.send("look around");
+    expect(paramsFor(writes, "turn/start")["collaborationMode"]).toEqual({
       mode: "plan",
-      settings: { developer_instructions: "Investigate only." },
+      settings: { model: "gpt-5.4", reasoning_effort: null, developer_instructions: "Investigate only." },
     });
     expect(session.sessionId).toBe("thr_mode");
   });

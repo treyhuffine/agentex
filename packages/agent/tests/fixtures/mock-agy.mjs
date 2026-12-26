@@ -62,6 +62,7 @@ if (args.includes("--help")) {
     "  --effort                        Reasoning effort for the current CLI session (low|medium|high|xhigh|max)",
     "  --mode                          Set the agent execution mode for this session (accept-edits, plan)",
     "  --model                         Model for the current CLI session",
+    ...(process.env.MOCK_AGY_HELP === "old" ? [] : ["  --json-schema                   JSON schema string or file"]),
     "  --output-format                 Output format for print mode (text, json, stream-json) (default text)",
   ];
   if (process.env.MOCK_AGY_HELP !== "old") {
@@ -220,7 +221,7 @@ function run() {
     stepUpdate({ step_index: step++, state: "DONE", step_type: "checkpoint", duration_seconds: 0.5 });
     stepUpdate({ step_index: step++, state: "DONE", step_type: "future_step_kind" });
     const denied = behavior === "denied" ? { denied_actions: [{ tool: "run_command", target: "rm -rf /tmp/x" }] } : {};
-    write({ event: "result", result: { conversation_id: conversationId, status: "SUCCESS", response: `${reply}\n`, duration_seconds: duration, num_turns: turns, usage, ...denied } });
+    write({ event: "result", result: { conversation_id: conversationId, status: "SUCCESS", response: `${reply}\n`, duration_seconds: duration, num_turns: turns, usage, ...denied, ...(process.env.MOCK_AGY_STRUCTURED_OUTPUT ? { structured_output: JSON.parse(process.env.MOCK_AGY_STRUCTURED_OUTPUT) } : {}) } });
     inTurn = false;
   };
 

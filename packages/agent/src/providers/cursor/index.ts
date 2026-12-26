@@ -1,3 +1,4 @@
+import { cursorControlCapabilities } from "./capabilities.js";
 import type { AgentSession, ProviderModule, SessionContext } from "../../types.js";
 import { cursorSessionCodec } from "./codec.js";
 import { resolveAuthForProvider } from "../../utils/auth.js";
@@ -5,6 +6,7 @@ import { resolveAuthForProvider } from "../../utils/auth.js";
 export const cursorProvider: ProviderModule = {
   type: "cursor",
   capabilities: {
+    controlPlane: cursorControlCapabilities,
     sessions: true,
     modelDiscovery: true,
     quotaProbing: false,

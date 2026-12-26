@@ -122,6 +122,21 @@ describe("executeClaudeProvider", () => {
     expect(result.errorCode).toBe("binary_not_found");
   });
 
+  it("passes the output schema to Claude", async () => {
+    const dumpFile = path.join(os.tmpdir(), `claude-args-${Date.now()}-${Math.random()}.txt`);
+    const outputSchema = { type: "object", properties: { answer: { type: "string" } } };
+    try {
+      await executeClaudeProvider(makeCtx({
+        config: { command: MOCK_AGENT, outputSchema },
+        env: { MOCK_BEHAVIOR: "success", MOCK_FORMAT: "claude", MOCK_DUMP_ARGS_TO: dumpFile },
+      }));
+      const args = await readDumpedArgs(dumpFile);
+      expect(JSON.parse(args[args.indexOf("--json-schema") + 1]!)).toEqual(outputSchema);
+    } finally {
+      await fs.rm(dumpFile, { force: true });
+    }
+  });
+
   it("passes --permission-mode plan when config.planMode is true", async () => {
     const dumpFile = path.join(os.tmpdir(), `claude-args-${Date.now()}-${Math.random()}.txt`);
     try {

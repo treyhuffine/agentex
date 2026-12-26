@@ -13,6 +13,8 @@ import type { CodexTranscriptLine } from "./transcript.js";
  *   response_item / reasoning                    → thinking
  *   response_item / function_call                → tool_call
  *   response_item / function_call_output         → tool_result
+ *   … of `send_message_to_user_async` or
+ *     `request_user_input_async`                 → assistant (`delivery: "async"`), its output nothing
  *   response_item / custom_tool_call             → tool_call
  *   response_item / custom_tool_call_output      → tool_result
  *   event_msg     / task_complete                → result (completed, or failed with `error`)
@@ -45,6 +47,18 @@ export function codexLineToStreamEvents(
     // Guardrail §9.5: never throw on a weird line.
     return [];
   }
+}
+
+/** What Codex shows the person for a mid-turn message or question, worded as it words it live. */
+function asyncMessageText(call: Record<string, unknown>): string | null {
+  const input = record(parseToolArguments(call["arguments"]));
+  if (call["name"] === "send_message_to_user_async") return str(input?.["message"]);
+  if (call["name"] !== "request_user_input_async" || !Array.isArray(input?.["questions"])) return null;
+  return input["questions"].flatMap((entry) => {
+    const question = record(entry), title = str(question?.["title"]);
+    const options = Array.isArray(question?.["options"]) ? question["options"] : [];
+    return title ? [[title, ...options.map((option) => `- ${String(option)}`)].join("\n")] : [];
+  }).join("\n\n") || null;
 }
 
 function mapLine(line: CodexTranscriptLine, sessionId: string | null): StreamEvent[] {
@@ -87,6 +101,14 @@ function mapLine(line: CodexTranscriptLine, sessionId: string | null): StreamEve
       // summary carries none.
       return [{ type: "thinking", text: extractReasoningSummary(payload["summary"]) ?? "", ...base }];
     }
+
+    // A message sent in the middle of a turn is a tool call on disk. Live, it is
+    // an assistant message, so a replay says the same.
+    if (innerType === "function_call") {
+      const text = asyncMessageText(payload);
+      if (text) return [{ type: "assistant", text, phase: "final_answer", delivery: "async", ...base }];
+    }
+    if (innerType === "function_call_output" && str(record(line.raw["metadata"])?.["delivered_assistant_message"])) return [];
 
     if (innerType === "function_call") {
       return [
