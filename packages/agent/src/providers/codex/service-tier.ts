@@ -2,7 +2,7 @@ import type { ProviderConfig, ProviderServiceTier } from "../../types.js";
 import type { ResolvedBinary } from "../../utils/binary.js";
 import { NativeTelemetryRpc } from "../../telemetry/native-rpc.js";
 import { record } from "../../utils/jsonl-lines.js";
-import { ServiceTierConfigurationError, serviceTierRuntimeVersion, validateServiceTier, versionAtLeast } from "../../utils/service-tier.js";
+import { olderThan, ServiceTierConfigurationError, serviceTierRuntimeVersion, validateServiceTier } from "../../utils/service-tier.js";
 
 export const codexTierId = (id: string): string => id === "fast" ? "priority" : id;
 
@@ -42,7 +42,7 @@ export async function validateCodexServiceTier(config: ProviderConfig, binary: R
   const tier = validateServiceTier(config.serviceTier);
   if (tier === undefined) return;
   const version = await serviceTierRuntimeVersion(binary, cwd, env, signal);
-  if (!versionAtLeast(version, [0, 163, 0])) throw new ServiceTierConfigurationError("unsupported_runtime", "First-class service tiers require Codex CLI 0.163.0 or newer");
+  if (olderThan(version, [0, 163, 0])) throw new ServiceTierConfigurationError("unsupported_runtime", "First-class service tiers require Codex CLI 0.163.0 or newer");
   if (tier === "default") return;
   const rpc = new NativeTelemetryRpc(binary.bin, [...binary.prefixArgs, ...configArgs, "app-server"], cwd, env, "codex", signal);
   try {

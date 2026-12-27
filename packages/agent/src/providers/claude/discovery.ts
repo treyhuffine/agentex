@@ -42,7 +42,7 @@
 import type { ListModelsOptions, ProviderModel } from "../../types.js";
 import { findBinary, type ResolvedBinary } from "../../utils/binary.js";
 import { buildEnv, ensurePathInEnv } from "../../utils/env.js";
-import { runChildProcess } from "../../utils/process.js";
+import { runChildProcess, type RunProcessResult } from "../../utils/process.js";
 import { withModelCache } from "../../utils/model-cache.js";
 import { translateEndpoint } from "../../utils/endpoint.js";
 import { serviceTierRuntimeVersion } from "../../utils/service-tier.js";
@@ -145,8 +145,8 @@ interface ProbeRuntime extends ClaudeBinary {
   help: string;
 }
 
-async function runClaude(runtime: ClaudeBinary, args: string[], timeoutSec = 30): Promise<string> {
-  const result = await runChildProcess({
+async function runClaude(runtime: ClaudeBinary, args: string[], timeoutSec = 30): Promise<RunProcessResult> {
+  return runChildProcess({
     runId: "claude-discovery",
     command: runtime.resolved.bin,
     args: [...runtime.resolved.prefixArgs, ...args],
@@ -154,7 +154,16 @@ async function runClaude(runtime: ClaudeBinary, args: string[], timeoutSec = 30)
     env: runtime.env,
     timeoutSec,
   });
-  return `${result.stdout}\n${result.stderr}`;
+}
+
+const outputOf = (result: RunProcessResult): string => `${result.stdout}\n${result.stderr}`;
+
+/** A probe that didn't answer, and what it did instead: the difference between a stuck CLI and a changed one. */
+function discoveryFailure(probe: string, result: RunProcessResult, timeoutSec: number): Error {
+  const said = outputOf(result).trim().split("\n").at(-1)?.slice(0, 200);
+  const what = result.timedOut ? `didn't finish in ${timeoutSec} seconds`
+    : `${result.exitCode === null ? "couldn't run" : `exited with ${result.exitCode}`}${said ? `: ${said}` : ""}`;
+  return new Error(`Claude Code discovery failed: \`${probe}\` ${what}`);
 }
 
 async function probeFlag(
@@ -162,10 +171,10 @@ async function probeFlag(
   flag: "--model" | "--effort",
   value: string,
 ): Promise<boolean> {
-  const output = await runClaude(
+  const output = outputOf(await runClaude(
     runtime,
     [...(runtime.bare ? ["--bare"] : []), flag, value, "-p", ""],
-  );
+  ));
   if (!ACCEPTED.test(output)) return false;
   return !(flag === "--effort" ? UNKNOWN_EFFORTS : UNKNOWN_MODEL).test(output);
 }
@@ -181,9 +190,11 @@ async function probeFlag(
  * would have. So a broken mechanism throws, and an empty list becomes a real
  * answer rather than a shrug.
  */
-async function probeMechanismWorks(runtime: ProbeRuntime): Promise<boolean> {
-  const output = await runClaude(runtime, [...(runtime.bare ? ["--bare"] : []), "-p", ""]);
-  return ACCEPTED.test(output);
+async function assertProbeWorks(runtime: ProbeRuntime): Promise<void> {
+  const timeoutSec = 30;
+  const args = [...(runtime.bare ? ["--bare"] : []), "-p", ""];
+  const result = await runClaude(runtime, args, timeoutSec);
+  if (!ACCEPTED.test(outputOf(result))) throw discoveryFailure(`claude ${args.slice(0, -1).join(" ")} ""`, result, timeoutSec);
 }
 
 /**
@@ -195,9 +206,7 @@ async function probeMechanismWorks(runtime: ProbeRuntime): Promise<boolean> {
  */
 export async function listClaudeEfforts(options: ListModelsOptions = {}): Promise<string[]> {
   const runtime = await probeRuntime(options);
-  if (!await probeMechanismWorks(runtime)) {
-    throw new Error("Claude Code effort discovery failed: the CLI did not respond as expected to a probe");
-  }
+  await assertProbeWorks(runtime);
   return discoverEfforts(runtime);
 }
 
@@ -211,7 +220,11 @@ async function probeRuntime(options: ListModelsOptions): Promise<ProbeRuntime> {
   const base: ClaudeBinary = { resolved, env, cwd: options.cwd ?? process.cwd() };
   // One spawn answers two questions: which efforts the binary advertises, and
   // whether it understands `--bare` well enough to probe without side effects.
-  const help = await runClaude(base, ["--help"], 15);
+  const timeoutSec = 15;
+  const result = await runClaude(base, ["--help"], timeoutSec);
+  // A CLI too stuck to print its help won't answer the next probe either.
+  if (result.timedOut) throw discoveryFailure("claude --help", result, timeoutSec);
+  const help = outputOf(result);
   return { ...base, bare: /--bare\b/.test(help), help };
 }
 
@@ -236,9 +249,7 @@ export async function listClaudeModels(options: ListModelsOptions = {}): Promise
     const tierEnv = claudeSettingsEnv(runtime.env, settings);
     // Throwing rather than returning [] keeps "no models" meaningful. Callers
     // already treat a discovery failure as "use your fallback catalog".
-    if (!await probeMechanismWorks(runtime)) {
-      throw new Error("Claude Code model discovery failed: the CLI did not respond as expected to a probe");
-    }
+    await assertProbeWorks(runtime);
     const [supportedEfforts, recognized, version, ultracode] = await Promise.all([
       discoverEfforts(runtime),
       Promise.all(CLAUDE_MODEL_CANDIDATES.map(async (candidate) => (

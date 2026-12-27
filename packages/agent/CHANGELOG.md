@@ -1,3 +1,9 @@
+## 0.0.64 - A slow version check no longer refuses a run
+
+- **Standard speed on Claude Code never needs a version check.** `serviceTier: "default"` looked up the CLI version first, and a `claude --version` that hung failed the run with "require Claude Code 2.1.205 or newer". Standard is what every version runs at, so there is nothing to check, and each run starts one process fewer.
+- **Only a version agentex could read can be too old.** Fast and Ultracode on Claude, and speed on Codex, refused an unknown version as if it were an old one. `listModels()` also left every speed off Claude's models then, so a host could refuse a speed the model has.
+- **Claude discovery says why it failed**: which probe, and whether it hung or what the CLI printed. A `claude --help` that hangs fails discovery after 15 seconds, instead of waiting 30 more on the next probe.
+
 ## 0.0.63 - Read, branch, revert and steer any chat, and goals you can stop
 
 - **Read and fork a saved conversation on Claude, Codex, OpenCode and Pi.** `providerConversations(provider)` takes a session id, needs no live session and never disturbs one that is open. `read()` returns turns (`id`, `prompt`, `messageIds`) and the provider's own records. `fork()` copies the conversation up to any turn, and the original stays as it is. One turn id works everywhere, whether the provider counts turns or messages, and a reply names its own (`conversationTurnId`, on Codex, Claude and OpenCode). Claude needs the optional package `@anthropic-ai/claude-agent-sdk`.

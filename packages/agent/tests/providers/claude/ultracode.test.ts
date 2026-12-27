@@ -88,6 +88,11 @@ for (const [name, run] of Object.entries(TRANSPORTS)) describe(`Ultracode throug
     expect((await launch()).settings).toEqual({ ultracode: false });
   });
 
+  it("trusts a CLI whose version lookup gets stuck", async () => {
+    await run({ model: "opus", ultracode: true }, { MOCK_SPEED_STUCK: "--version" });
+    expect((await launch()).settings).toEqual({ ultracode: true });
+  }, 20_000);
+
   it("rejects host settings that disagree or can't be read", async () => {
     for (const settings of ['{"ultracode":false}', "missing.json"]) {
       await expect(run({ model: "opus", ultracode: true, extraArgs: ["--settings", settings] }))

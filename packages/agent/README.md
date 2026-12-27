@@ -1487,8 +1487,8 @@ Omit the field to inherit native defaults; use `"default"` to explicitly select
 Standard, including when resuming. `listModels()` exposes tier choices and
 availability. Results, sessions, and `service_tier` events distinguish requested,
 selected, and provider-observed speed. Paid tiers require provider access; no
-effective observation means unknown. Requires Codex 0.163.0+ or Claude Code
-2.1.205+. See the [inference speed guide](docs/inference-speed.md) for validation,
+effective observation means unknown. Requires Codex 0.163.0+, or Claude Code
+2.1.205+ for Fast. See the [inference speed guide](docs/inference-speed.md) for validation,
 settings merging, resume behavior, and CLI verification.
 
 ## Temporary Config Override

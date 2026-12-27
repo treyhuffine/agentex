@@ -10,6 +10,8 @@ const tierArg = args.find(arg => arg.startsWith('service_tier='));
 const tier = tierArg ? JSON.parse(tierArg.slice(13)) : 'default';
 let turnCount = 0;
 let currentModel;
+// A CLI that gets stuck on some probes: a comma-separated list of the flags that never answer.
+if ((process.env.MOCK_SPEED_STUCK || '').split(',').some(flag => flag && args.includes(flag))) await new Promise(resolve => setTimeout(resolve, 60_000));
 if (args.includes('--version')) { console.log(process.env.MOCK_SPEED_VERSION || (claude ? '2.1.305 (Claude Code)' : 'codex-cli 0.163.0')); process.exit(); }
 if (args.includes('--help')) { console.log('--bare\n  --effort <level> (low, medium, high)'); process.exit(); }
 if (args.includes('features')) { console.log(`fast_mode stable ${process.env.MOCK_SPEED_DISABLED !== '1'}\nultrafast_mode stable true`); process.exit(); }
