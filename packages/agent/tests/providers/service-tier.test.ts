@@ -89,9 +89,26 @@ for (const provider of ['codex', 'claude']) describe(`${provider} first-class se
     await expect(getProvider(provider).execute({ cwd: dir, prompt: 'hello', env: env(provider, { MOCK_SPEED_VERSION: '0.1.0' }), config: { command, model: 'opus', serviceTier: 'fast' } })).rejects.toMatchObject({ code: 'unsupported_runtime' });
     await expect(stat(log)).rejects.toThrow();
   });
+  it('runs when the version lookup gets stuck, since only a version it read can be too old', async () => {
+    const tier = provider === 'codex' ? 'default' : 'fast';
+    const result = await getProvider(provider).execute({ cwd: dir, prompt: 'hello', env: env(provider, { MOCK_SPEED_STUCK: '--version' }), config: { command, model: provider === 'codex' ? 'gpt-test' : 'opus', serviceTier: tier } });
+    expect(result).toMatchObject({ status: 'completed', serviceTier: { requested: tier } });
+  }, 20_000);
   it.each(['', 'fast\n', 'Fast', 'fast tier'])('rejects malformed id %j', async (serviceTier) => {
     await expect(getProvider(provider).execute({ cwd: dir, prompt: 'hello', env: env(provider), config: { command, serviceTier } })).rejects.toBeInstanceOf(ServiceTierConfigurationError);
   });
+});
+
+describe('Claude Standard speed', () => {
+  it('runs on any version without looking it up', async () => {
+    const result = await getProvider('claude').execute({ cwd: dir, prompt: 'hello', env: env('claude', { MOCK_SPEED_VERSION: '2.0.0 (Claude Code)', MOCK_SPEED_STUCK: '--version' }), config: { command, model: 'sonnet', serviceTier: 'default' } });
+    expect(result.status).toBe('completed');
+    expect((await messages()).find(m => m.settings).settings.fastMode).toBe(false);
+  });
+  it('still lists speeds when the version lookup gets stuck', async () => {
+    const models = await listClaudeModels({ cwd: dir, env: env('claude', { MOCK_SPEED_STUCK: '--version' }), config: { command } });
+    expect(models.find(model => model.id === 'opus')?.serviceTiers?.map(tier => tier.id)).toEqual(['default', 'fast']);
+  }, 20_000);
 });
 
 describe('Codex validation and discovery', () => {

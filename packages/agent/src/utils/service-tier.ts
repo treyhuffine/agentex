@@ -22,6 +22,14 @@ export function versionAtLeast(version: string | null, minimum: [number, number,
   return true;
 }
 
+/**
+ * Whether a CLI is known to be too old for a feature. A version nobody could
+ * read (a slow or stuck `--version`) isn't old, so it refuses nothing.
+ */
+export function olderThan(version: string | null, minimum: [number, number, number]): boolean {
+  return version !== null && !versionAtLeast(version, minimum);
+}
+
 export async function serviceTierRuntimeVersion(binary: ResolvedBinary, cwd: string, env: Record<string, string>, signal?: AbortSignal): Promise<string | null> {
   const result = await runChildProcess({ runId: "service-tier-version", command: binary.bin,
     args: [...binary.prefixArgs, "--version"], cwd, env, timeoutSec: 5, graceSec: 1, signal });

@@ -8,7 +8,11 @@ Standard. Agent Ex never enables a paid tier automatically.
 | Provider | Tier IDs | Minimum CLI for this integration |
 | --- | --- | --- |
 | Codex | `default`, `priority` (`fast` alias), `ultrafast`, and future catalog IDs | 0.163.0 |
-| Claude Code | `default`, `fast` | 2.1.205 |
+| Claude Code | `default`, `fast` | 2.1.205 for `fast`, any for `default` |
+
+A CLI older than that is refused before inference. One whose version can't be
+read, such as a `--version` that hangs, is not: the CLI itself is what knows
+whether it can run the request.
 
 Paid-tier availability depends on the model, account, organization settings, and
 capacity. Fast and Ultrafast have different usage costs. Check the provider's

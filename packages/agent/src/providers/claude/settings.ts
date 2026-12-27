@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { ServiceTierConfigurationError, UltracodeConfigurationError, type ProviderConfig } from "../../types.js";
 import type { ResolvedBinary } from "../../utils/binary.js";
 import { record } from "../../utils/jsonl-lines.js";
-import { serviceTierRuntimeVersion, validateServiceTier, versionAtLeast } from "../../utils/service-tier.js";
+import { olderThan, serviceTierRuntimeVersion, validateServiceTier } from "../../utils/service-tier.js";
 import { claudeFastMode } from "./service-tier.js";
 
 /** Whether `config` chooses anything that travels in the settings file. */
@@ -58,14 +58,14 @@ export async function prepareClaudeSettings(config: ProviderConfig, model: strin
   const tier = validateServiceTier(config.serviceTier);
   const { ultracode } = config;
   if (tier === undefined && ultracode === undefined) return { args: config.extraArgs ?? [], path: null };
-  // Turning Ultracode off is safe on every version: older ones ignore the key.
-  const version = tier !== undefined || ultracode ? await serviceTierRuntimeVersion(binary, cwd, env, signal) : null;
+  // Standard speed and Ultracode off are safe on every version: older ones ignore the keys.
+  const version = tier === "fast" || ultracode ? await serviceTierRuntimeVersion(binary, cwd, env, signal) : null;
   const { args, settings, selectedModel } = await readClaudeSettings(config, cwd, model);
   const merged = { ...settings };
   if (tier !== undefined) merged["fastMode"] = claudeFastMode(tier, version, selectedModel, settings, env);
   if (ultracode !== undefined) {
     // Before 2.1.284 the setting did nothing below xhigh, so it would be dropped silently.
-    if (ultracode && !versionAtLeast(version, [2, 1, 284])) throw new UltracodeConfigurationError("unsupported_runtime", "Ultracode as a setting requires Claude Code 2.1.284 or newer");
+    if (ultracode && olderThan(version, [2, 1, 284])) throw new UltracodeConfigurationError("unsupported_runtime", "Ultracode as a setting requires Claude Code 2.1.284 or newer");
     if (Object.hasOwn(settings, "ultracode") && settings["ultracode"] !== ultracode) throw new UltracodeConfigurationError("conflicting_settings", "config.ultracode conflicts with --settings ultracode");
     merged["ultracode"] = ultracode;
   }
