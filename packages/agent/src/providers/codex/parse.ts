@@ -947,10 +947,19 @@ export function stripCodexRolloutNoise(text: string): string {
     .join("\n");
 }
 
-const CODEX_AUTH_RE = /OPENAI_API_KEY\s+is\s+not\s+set|unauthorized|authentication.*required|invalid.*api.*key/i;
+const CODEX_AUTH_RE = /not\s+logged\s+in|OPENAI_API_KEY\s+is\s+not\s+set|unauthorized|authentication.*required|invalid.*api.*key/i;
+/** A log line about one of the person's MCP servers (`rmcp::transport`, `codex_mcp_startup`). Its sign-in isn't Codex's. */
+const CODEX_MCP_LOG_RE = /^\S+\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+\S*mcp\S*:/i;
 
-export function isCodexAuthRequired(stdout: string, stderr: string): boolean {
-  return CODEX_AUTH_RE.test(stdout) || CODEX_AUTH_RE.test(stderr);
+/**
+ * Whether a run that failed did so because Codex isn't signed in. Reads only
+ * why it says it failed: its own error, and its log without the lines about
+ * MCP servers. Never the answer, which can be about signing in to anything,
+ * so only ask this about a run that failed.
+ */
+export function isCodexAuthRequired(errorMessage: string | null, stderr: string): boolean {
+  if (errorMessage && CODEX_AUTH_RE.test(errorMessage)) return true;
+  return CODEX_AUTH_RE.test(stderr.split(/\r?\n/).filter((line) => !CODEX_MCP_LOG_RE.test(line.trim())).join("\n"));
 }
 
 const CODEX_UNKNOWN_SESSION_RE = /unknown.*session|session.*not.*found|thread.*not.*found/i;

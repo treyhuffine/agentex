@@ -19,6 +19,14 @@ export const CODEX_SUCCESS_OUTPUT = [
 export const CODEX_AUTH_ERROR_OUTPUT = "";
 export const CODEX_AUTH_STDERR = "Error: OPENAI_API_KEY is not set\n";
 
+/** What `codex exec` 0.177 prints when nobody is signed in. */
+export const CODEX_SIGNED_OUT_STDERR = "Reading additional input from stdin...\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n";
+/** Its log on a run that works, when one of the person's MCP servers wants signing in. */
+export const CODEX_MCP_AUTH_STDERR = [
+  '2026-12-29T20:30:03.761245Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { www_authenticate_header: "Bearer realm=\\"OAuth\\"" })',
+  '2026-12-29T20:30:03.763188Z  WARN codex_mcp_startup: MCP server unavailable server_name="example" reason="authentication required; sign in to the MCP server"',
+].join("\n");
+
 export const CODEX_ERROR_OUTPUT = [
   JSON.stringify({ type: "thread.started", thread_id: "thread-err-1" }),
   JSON.stringify({ type: "error", message: "Something went wrong" }),

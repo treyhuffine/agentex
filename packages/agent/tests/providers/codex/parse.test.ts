@@ -9,6 +9,8 @@ import {
 import {
   CODEX_SUCCESS_OUTPUT,
   CODEX_AUTH_STDERR,
+  CODEX_MCP_AUTH_STDERR,
+  CODEX_SIGNED_OUT_STDERR,
   CODEX_ERROR_OUTPUT,
   CODEX_TURN_FAILED_OUTPUT,
   CODEX_MALFORMED_OUTPUT,
@@ -746,11 +748,21 @@ describe("stripCodexRolloutNoise", () => {
 
 describe("isCodexAuthRequired", () => {
   it("detects missing OPENAI_API_KEY", () => {
-    expect(isCodexAuthRequired("", CODEX_AUTH_STDERR)).toBe(true);
+    expect(isCodexAuthRequired(null, CODEX_AUTH_STDERR)).toBe(true);
   });
 
-  it("returns false for normal output", () => {
-    expect(isCodexAuthRequired(CODEX_SUCCESS_OUTPUT, "")).toBe(false);
+  it("detects a Codex nobody is signed in to", () => {
+    expect(isCodexAuthRequired(null, CODEX_SIGNED_OUT_STDERR)).toBe(true);
+  });
+
+  it("detects it from Codex's own error", () => {
+    expect(isCodexAuthRequired("unexpected status 401 Unauthorized", "")).toBe(true);
+    expect(isCodexAuthRequired("stream disconnected", "")).toBe(false);
+  });
+
+  it("leaves an MCP server's sign-in out of it", () => {
+    expect(isCodexAuthRequired("Something went wrong", CODEX_MCP_AUTH_STDERR)).toBe(false);
+    expect(isCodexAuthRequired(null, `${CODEX_MCP_AUTH_STDERR}\n${CODEX_SIGNED_OUT_STDERR}`)).toBe(true);
   });
 });
 

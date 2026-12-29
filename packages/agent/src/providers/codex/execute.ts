@@ -321,7 +321,8 @@ async function executeCodexProviderInner(ctx: ExecutionContext): Promise<Executi
   const processErrorCode = deriveErrorCode(proc);
 
   let errorCode = processErrorCode;
-  if (!errorCode && isCodexAuthRequired(proc.stdout, proc.stderr)) {
+  const failed = (proc.exitCode ?? 0) !== 0 || parsed.isError;
+  if (!errorCode && failed && isCodexAuthRequired(parsed.errorMessage, proc.stderr)) {
     errorCode = "auth_required";
     // Codex emits `type: "error"` / `type: "turn.failed"` events but those
     // are generic — the auth-vs-rate-limit distinction lives in the text.
@@ -350,7 +351,7 @@ async function executeCodexProviderInner(ctx: ExecutionContext): Promise<Executi
 
   const errorMessage = (() => {
     if (proc.timedOut) return `Timed out after ${config.timeoutSec ?? 0}s`;
-    if (errorCode === "auth_required") return "Codex requires OPENAI_API_KEY.";
+    if (errorCode === "auth_required") return "Codex isn't signed in. Run `codex login`, or set an API key.";
     if ((proc.exitCode ?? 0) !== 0) {
       return parsed.errorMessage ?? stripCodexRolloutNoise(proc.stderr).split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? `Codex exited with code ${proc.exitCode ?? -1}`;
     }
