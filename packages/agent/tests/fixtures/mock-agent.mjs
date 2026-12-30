@@ -221,6 +221,14 @@ function emitCodex() {
       process.exit(1);
       break;
 
+    // Its key or sign-in is refused: the reason is only in the nested error.
+    case "refused":
+      console.log(JSON.stringify({ type: "thread.started", thread_id: "codex-thread-1" }));
+      console.log(JSON.stringify({ type: "error", message: "unexpected status 401 Unauthorized" }));
+      console.log(JSON.stringify({ type: "turn.failed", error: { message: "unexpected status 401 Unauthorized" } }));
+      process.exit(1);
+      break;
+
     // Works, while one of the person's MCP servers isn't signed in, and the
     // answer is about signing in too.
     case "mcp_signed_out":

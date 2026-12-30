@@ -123,6 +123,18 @@ describe("executeCodexProvider", () => {
     expect(result.errorMessage).toContain("codex login");
   });
 
+  it("counts as signed out when its sign-in is refused partway", async () => {
+    const events: StreamEvent[] = [];
+    const result = await executeCodexProvider(makeCtx({
+      config: { command: MOCK_CODEX },
+      env: { MOCK_BEHAVIOR: "refused" },
+      onEvent: (event) => { events.push(event); },
+    }));
+
+    expect(result).toMatchObject({ status: "failed", errorCode: "auth_required" });
+    expect(events.find((event) => event.type === "auth_required")).toMatchObject({ message: "unexpected status 401 Unauthorized", loginCommand: "codex login" });
+  });
+
   // The person's own MCP servers log to the same stderr, and an answer can be
   // about signing in to anything. Neither says Codex is signed out.
   it("completes when an MCP server wants signing in, or the answer mentions it", async () => {

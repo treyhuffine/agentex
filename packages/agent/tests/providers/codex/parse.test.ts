@@ -11,6 +11,8 @@ import {
   CODEX_AUTH_STDERR,
   CODEX_MCP_AUTH_STDERR,
   CODEX_SIGNED_OUT_STDERR,
+  CODEX_REFUSED_OUTPUT,
+  CODEX_RECONNECTED_OUTPUT,
   CODEX_ERROR_OUTPUT,
   CODEX_TURN_FAILED_OUTPUT,
   CODEX_MALFORMED_OUTPUT,
@@ -37,6 +39,22 @@ describe("parseCodexJsonl", () => {
     const result = parseCodexJsonl(CODEX_ERROR_OUTPUT);
     expect(result.isError).toBe(true);
     expect(result.errorMessage).toBe("Something went wrong");
+  });
+
+  it("reads the reason nested in turn.failed", () => {
+    expect(parseCodexJsonl(CODEX_REFUSED_OUTPUT)).toMatchObject({ isError: true, errorMessage: "unexpected status 401 Unauthorized: Incorrect API key provided" });
+  });
+
+  it("keeps the error before a turn.failed that gives no reason", () => {
+    const output = [
+      JSON.stringify({ type: "error", message: "unexpected status 401 Unauthorized" }),
+      JSON.stringify({ type: "turn.failed" }),
+    ].join("\n");
+    expect(parseCodexJsonl(output).errorMessage).toBe("unexpected status 401 Unauthorized");
+  });
+
+  it("isn't an error when it reconnected and finished", () => {
+    expect(parseCodexJsonl(CODEX_RECONNECTED_OUTPUT)).toMatchObject({ isError: false, errorMessage: null, summary: "ok" });
   });
 
   it("detects turn.failed events", () => {
@@ -763,6 +781,8 @@ describe("isCodexAuthRequired", () => {
   it("leaves an MCP server's sign-in out of it", () => {
     expect(isCodexAuthRequired("Something went wrong", CODEX_MCP_AUTH_STDERR)).toBe(false);
     expect(isCodexAuthRequired(null, `${CODEX_MCP_AUTH_STDERR}\n${CODEX_SIGNED_OUT_STDERR}`)).toBe(true);
+    expect(isCodexAuthRequired("Rate limit exceeded", "MCP server unavailable: not logged in")).toBe(false);
+    expect(isCodexAuthRequired("required MCP servers failed to start: docs: not logged in", "")).toBe(false);
   });
 });
 

@@ -27,6 +27,23 @@ export const CODEX_MCP_AUTH_STDERR = [
   '2026-12-29T20:30:03.763188Z  WARN codex_mcp_startup: MCP server unavailable server_name="example" reason="authentication required; sign in to the MCP server"',
 ].join("\n");
 
+/** What `codex exec` 0.177 prints when the key or sign-in it has is refused. */
+export const CODEX_REFUSED_OUTPUT = [
+  JSON.stringify({ type: "thread.started", thread_id: "thread-401" }),
+  JSON.stringify({ type: "turn.started" }),
+  JSON.stringify({ type: "error", message: "Reconnecting... 2/5 (unexpected status 401 Unauthorized: Incorrect API key provided)" }),
+  JSON.stringify({ type: "error", message: "unexpected status 401 Unauthorized: Incorrect API key provided" }),
+  JSON.stringify({ type: "turn.failed", error: { message: "unexpected status 401 Unauthorized: Incorrect API key provided" } }),
+].join("\n");
+
+/** A run that lost its connection for a moment and then answered. */
+export const CODEX_RECONNECTED_OUTPUT = [
+  JSON.stringify({ type: "thread.started", thread_id: "thread-reconnected" }),
+  JSON.stringify({ type: "error", message: "Reconnecting... 1/5 (unexpected status 401 Unauthorized)" }),
+  JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "ok" } }),
+  JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } }),
+].join("\n");
+
 export const CODEX_ERROR_OUTPUT = [
   JSON.stringify({ type: "thread.started", thread_id: "thread-err-1" }),
   JSON.stringify({ type: "error", message: "Something went wrong" }),
