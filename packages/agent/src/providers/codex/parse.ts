@@ -274,13 +274,21 @@ export function parseCodexJsonl(stdout: string): CodexParsedResult {
         totalCachedInputTokens += cachedInputTokens;
         hasUsage = true;
       }
+      // An `error` before this was one it recovered from, such as "Reconnecting... 2/5".
+      isError = false;
+      errorMessage = null;
       finalEvent = event;
       continue;
     }
 
     if (type === "turn.failed") {
       isError = true;
-      errorMessage = asNullableString(event["message"]) ?? asNullableString(event["error"]);
+      // `codex exec` nests the reason: `error: { message }`. One without a
+      // reason keeps the `error` event's before it.
+      errorMessage = asNullableString(event["message"])
+        ?? asNullableString(event["error"])
+        ?? asNullableString(parseObject(event["error"])["message"])
+        ?? errorMessage;
       finalEvent = event;
       continue;
     }
@@ -947,10 +955,18 @@ export function stripCodexRolloutNoise(text: string): string {
     .join("\n");
 }
 
-const CODEX_AUTH_RE = /OPENAI_API_KEY\s+is\s+not\s+set|unauthorized|authentication.*required|invalid.*api.*key/i;
+const CODEX_AUTH_RE = /not\s+logged\s+in|OPENAI_API_KEY\s+is\s+not\s+set|unauthorized|authentication.*required|invalid.*api.*key/i;
 
-export function isCodexAuthRequired(stdout: string, stderr: string): boolean {
-  return CODEX_AUTH_RE.test(stdout) || CODEX_AUTH_RE.test(stderr);
+/**
+ * Whether a run that failed did so because Codex isn't signed in. Reads only
+ * why it says it failed, its own error and its log, and leaves out every line
+ * about one of the person's MCP servers (`rmcp::transport`,
+ * `codex_mcp_startup`, "MCP server unavailable"), whose sign-in isn't Codex's.
+ * Never the answer, which can be about signing in to anything, so only ask
+ * this about a run that failed.
+ */
+export function isCodexAuthRequired(errorMessage: string | null, stderr: string): boolean {
+  return `${errorMessage ?? ""}\n${stderr}`.split(/\r?\n/).some((line) => CODEX_AUTH_RE.test(line) && !/mcp/i.test(line));
 }
 
 const CODEX_UNKNOWN_SESSION_RE = /unknown.*session|session.*not.*found|thread.*not.*found/i;

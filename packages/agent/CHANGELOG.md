@@ -1,3 +1,9 @@
+## 0.0.65 - A Codex run that worked is no longer called signed out
+
+- **Codex counts as signed out only when a run fails and says so.** Any run whose output or log mentioned signing in came back as `failed` with `auth_required`, even when Codex had answered: an MCP server of the person's that isn't signed in logs it on every run, and an answer about a 401 did it too. Now only a failed run is looked at, by its own error and its log, without the lines about MCP servers.
+- **A Codex nobody is signed in to is recognized.** Current versions say "Not logged in", which came back as an unknown failure. The message now says to run `codex login`.
+- **Why a Codex run failed is no longer lost.** `codex exec` nests the reason in `turn.failed`, which was read as no reason at all, so the message was a line from the log or "Codex exited with code 1". And a run that lost its connection for a moment and then finished is completed, not failed.
+
 ## 0.0.64 - A slow version check no longer refuses a run
 
 - **Standard speed on Claude Code never needs a version check.** `serviceTier: "default"` looked up the CLI version first, and a `claude --version` that hung failed the run with "require Claude Code 2.1.205 or newer". Standard is what every version runs at, so there is nothing to check, and each run starts one process fewer.
